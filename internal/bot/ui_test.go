@@ -140,18 +140,20 @@ func TestTodayUpcomingTodoViews(t *testing.T) {
 		t.Fatalf("week view contains hidden items:\n%s", week)
 	}
 
-	// Todo list sorted by deadline with overdue marker and undated last.
+	// Todo list groups tasks by due day and shows priorities; undated tasks go last.
 	e.say(t, btnTodo)
 	todo := e.lastText(t)
 	if !strings.HasPrefix(todo, "✅ Todo:") {
 		t.Fatalf("todo header = %q", todo)
 	}
+	if !strings.Contains(todo, priorityLegend) {
+		t.Fatalf("todo legend missing:\n%s", todo)
+	}
 	for _, want := range []string{
-		"1. Старое дело — до 13.12.2026 18:00 (просрочено)",
-		"2. Позвонить — до 14.12.2026 18:00",
-		"3. Отчёт сегодня — до 14.12.2026",
-		"4. Купить подарок — до 15.12.2026",
-		"5. Когда-нибудь",
+		"⚠️ 13.12.2026 (вс) — просрочено\n1. ⚪ Старое дело — до 13.12.2026 18:00 (просрочено)",
+		"📅 14.12.2026 (пн) — сегодня\n2. ⚪ Позвонить — до 14.12.2026 18:00\n3. ⚪ Отчёт сегодня — до 14.12.2026",
+		"📅 15.12.2026 (вт) — завтра\n4. ⚪ Купить подарок — до 15.12.2026",
+		"Без срока\n5. ⚪ Когда-нибудь",
 	} {
 		if !strings.Contains(todo, want) {
 			t.Fatalf("todo view missing %q:\n%s", want, todo)
@@ -159,6 +161,16 @@ func TestTodayUpcomingTodoViews(t *testing.T) {
 	}
 	if strings.Contains(todo, "Сделано") {
 		t.Fatalf("todo view contains completed task:\n%s", todo)
+	}
+	// Todo now has one task button per task (no quick-done) that opens the card.
+	todoCbs := e.lastSentCallbacks(t)
+	for _, cb := range todoCbs {
+		if strings.HasPrefix(cb, "qdone:") {
+			t.Fatalf("todo must not have quick-done buttons: %v", todoCbs)
+		}
+	}
+	for _, want := range []string{"card:t:1:todo", "card:t:4:todo", "card:t:5:todo"} {
+		assertHasCallback(t, todoCbs, want)
 	}
 	_ = evToday
 }

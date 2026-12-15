@@ -17,11 +17,13 @@ type editTextFunc func(string, any) error
 
 func safeOrigin(origin string) string {
 	switch origin {
-	case "today", "week", "todo":
+	case "today", "week":
 		return origin
-	default:
-		return "todo"
 	}
+	if page, ok := todoPageFromOrigin(origin); ok {
+		return originForTodoPage(page)
+	}
+	return "todo"
 }
 
 func reminderStatusLabel(status string) string {

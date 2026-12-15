@@ -3,6 +3,8 @@ package bot
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +21,9 @@ const (
 	kindEvent    = "event"
 	kindReminder = "reminder"
 
-	viewLimit = 15
+	viewLimit      = 15
+	todoPageSize   = 15
+	priorityLegend = "Приоритет: 🔴 критический · 🟠 важный · ⚪ обычный"
 )
 
 type addState struct {
@@ -92,6 +96,39 @@ func priorityLabel(p int) string {
 	default:
 		return "обычный"
 	}
+}
+
+func priorityMark(p int) string {
+	switch p {
+	case 2:
+		return "🔴"
+	case 1:
+		return "🟠"
+	default:
+		return "⚪"
+	}
+}
+
+// todoPageFromOrigin parses Todo view origins: "todo" (page 1) and
+// "todo_p<N>" (page N). Other origins return ok=false.
+func todoPageFromOrigin(origin string) (int, bool) {
+	if origin == "todo" {
+		return 1, true
+	}
+	if strings.HasPrefix(origin, "todo_p") {
+		n, err := strconv.Atoi(strings.TrimPrefix(origin, "todo_p"))
+		if err == nil && n >= 1 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func originForTodoPage(page int) string {
+	if page <= 1 {
+		return "todo"
+	}
+	return fmt.Sprintf("todo_p%d", page)
 }
 
 func eventLine(e *store.Event, loc *time.Location) string {
@@ -200,46 +237,12 @@ func keyboardForEntries(entries []listEntry, origin string) *telegram.InlineKeyb
 }
 
 func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegram.InlineKeyboardMarkup, error) {
+	if page, ok := todoPageFromOrigin(origin); ok {
+		return b.buildTodoView(ctx, page)
+	}
 	now := b.now()
 	labelFor := b.labelFor(ctx)
 	switch origin {
-	case "todo":
-		tasks, err := b.st.ListTodos()
-		if err != nil {
-			return "", nil, err
-		}
-		var sb strings.Builder
-		sb.WriteString("✅ Todo:")
-		if len(tasks) == 0 {
-			sb.WriteString("\n\nОткрытых задач нет 🎉")
-			return sb.String(), nil, nil
-		}
-		sb.WriteString("\n")
-		var entries []listEntry
-		for i, t := range tasks {
-			if i >= viewLimit {
-				break
-			}
-			line := fmt.Sprintf("%d. %s", i+1, t.Title)
-			if d := taskDeadline(t, b.loc); d != "" {
-				line += " — до " + d
-			}
-			if store.IsOverdue(t, now) {
-				line += " (просрочено)"
-			}
-			if t.Repeat != "" {
-				line += " 🔁"
-			}
-			line += creatorMark(labelFor(t.Owner, t.OwnerLabel))
-			sb.WriteString("\n")
-			sb.WriteString(line)
-			entries = append(entries, listEntry{kind: "t", id: t.ID, quickDone: true})
-		}
-		if len(tasks) > viewLimit {
-			fmt.Fprintf(&sb, "\n\n…и ещё %d (показаны первые %d)", len(tasks)-viewLimit, viewLimit)
-		}
-		return truncate(sb.String(), 3900), keyboardForEntries(entries, "todo"), nil
-
 	case "today", "week":
 		var ag *store.Agenda
 		var err error
@@ -339,6 +342,139 @@ func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegr
 		return truncate(sb.String(), 3900), keyboardForEntries(entries, origin), nil
 	}
 	return "", nil, fmt.Errorf("unknown view origin %q", origin)
+}
+
+func todoDayOf(t *store.Task, loc *time.Location) (time.Time, bool) {
+	if t.DueAt == nil {
+		return time.Time{}, false
+	}
+	lt := t.DueAt.In(loc)
+	return time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, loc), true
+}
+
+func todoDayHeading(day, today time.Time, loc *time.Location) string {
+	label := formatDate(day, loc) + " (" + weekdayShort(day, loc) + ")"
+	switch {
+	case day.Before(today):
+		return "⚠️ " + label + " — просрочено"
+	case day.Equal(today):
+		return "📅 " + label + " — сегодня"
+	case day.Equal(today.AddDate(0, 0, 1)):
+		return "📅 " + label + " — завтра"
+	default:
+		return "📅 " + label
+	}
+}
+
+// buildTodoView renders the paginated Todo list: tasks are grouped by due day
+// (Moscow), sorted by priority then due time within a day, and each task has a
+// single inline button that opens its card. Only Todo uses this view.
+func (b *Bot) buildTodoView(ctx context.Context, page int) (string, *telegram.InlineKeyboardMarkup, error) {
+	now := b.now()
+	tasks, err := b.st.ListTodos()
+	if err != nil {
+		return "", nil, err
+	}
+	if len(tasks) == 0 {
+		return "✅ Todo:\n\nОткрытых задач нет 🎉", nil, nil
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		ti, tj := tasks[i], tasks[j]
+		di, oki := todoDayOf(ti, b.loc)
+		dj, okj := todoDayOf(tj, b.loc)
+		if oki != okj {
+			return oki
+		}
+		if oki && !di.Equal(dj) {
+			return di.Before(dj)
+		}
+		if ti.Priority != tj.Priority {
+			return ti.Priority > tj.Priority
+		}
+		if oki && ti.DueAt != nil && tj.DueAt != nil && !ti.DueAt.Equal(*tj.DueAt) {
+			return ti.DueAt.Before(*tj.DueAt)
+		}
+		return ti.ID < tj.ID
+	})
+
+	total := len(tasks)
+	totalPages := (total + todoPageSize - 1) / todoPageSize
+	if page < 1 {
+		page = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * todoPageSize
+	end := start + todoPageSize
+	if end > total {
+		end = total
+	}
+	origin := originForTodoPage(page)
+	labelFor := b.labelFor(ctx)
+	todayStart, _ := b.st.DayBounds(now)
+	today := todayStart.In(b.loc)
+
+	var sb strings.Builder
+	sb.WriteString("✅ Todo:")
+	if totalPages > 1 {
+		fmt.Fprintf(&sb, " страница %d из %d (всего %d)", page, totalPages, total)
+	}
+	sb.WriteString("\n")
+	sb.WriteString(priorityLegend)
+
+	rows := make([][]telegram.InlineKeyboardButton, 0, end-start+1)
+	prevKey := ""
+	for i := start; i < end; i++ {
+		t := tasks[i]
+		day, hasDay := todoDayOf(t, b.loc)
+		key := "none"
+		if hasDay {
+			key = day.Format("2006-01-02")
+		}
+		if key != prevKey {
+			sb.WriteString("\n\n")
+			if hasDay {
+				sb.WriteString(todoDayHeading(day, today, b.loc))
+			} else {
+				sb.WriteString("Без срока")
+			}
+			prevKey = key
+		}
+		num := i + 1
+		marker := priorityMark(t.Priority)
+		line := fmt.Sprintf("%d. %s %s", num, marker, t.Title)
+		if d := taskDeadline(t, b.loc); d != "" {
+			line += " — до " + d
+		}
+		if store.IsOverdue(t, now) {
+			line += " (просрочено)"
+		}
+		if t.Repeat != "" {
+			line += " 🔁"
+		}
+		line += creatorMark(labelFor(t.Owner, t.OwnerLabel))
+		sb.WriteString("\n")
+		sb.WriteString(line)
+
+		buttonText := fmt.Sprintf("%d. %s %s", num, marker, truncate(t.Title, 20))
+		rows = append(rows, []telegram.InlineKeyboardButton{
+			btn(buttonText, fmt.Sprintf("card:t:%d:%s", t.ID, origin)),
+		})
+	}
+	if totalPages > 1 {
+		var navRow []telegram.InlineKeyboardButton
+		if page > 1 {
+			navRow = append(navRow, btn("⬅️ Назад", "nav:"+originForTodoPage(page-1)))
+		}
+		if page < totalPages {
+			navRow = append(navRow, btn("Вперёд ➡️", "nav:"+originForTodoPage(page+1)))
+		}
+		if len(navRow) > 0 {
+			rows = append(rows, navRow)
+		}
+	}
+	return truncate(sb.String(), 3900), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}, nil
 }
 
 func (b *Bot) showToday(ctx context.Context, chatID int64) error {

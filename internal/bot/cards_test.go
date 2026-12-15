@@ -87,38 +87,26 @@ func TestTaskListQuickDoneAndCardNavigation(t *testing.T) {
 
 	e.say(t, btnTodo)
 	todo := e.lastText(t)
-	if !strings.Contains(todo, "1. Позвонить — до 14.12.2026 18:00") || !strings.Contains(todo, "2. Купить хлеб") {
+	if !strings.Contains(todo, "1. ⚪ Позвонить — до 14.12.2026 18:00") || !strings.Contains(todo, "2. ⚪ Купить хлеб") {
 		t.Fatalf("todo list = %q", todo)
 	}
 	cbs := e.lastSentCallbacks(t)
 	for _, want := range []string{
-		fmt.Sprintf("qdone:%d:todo", task1.ID), fmt.Sprintf("card:t:%d:todo", task1.ID),
-		fmt.Sprintf("qdone:%d:todo", task2.ID), fmt.Sprintf("card:t:%d:todo", task2.ID),
+		fmt.Sprintf("card:t:%d:todo", task1.ID),
+		fmt.Sprintf("card:t:%d:todo", task2.ID),
 	} {
 		assertHasCallback(t, cbs, want)
 	}
-
-	// Quick done from the list refreshes the list in place.
-	e.press(t, 77, fmt.Sprintf("qdone:%d:todo", task1.ID))
-	if got, _ := e.st.GetTask(task1.ID); got.Status != store.TaskDone {
-		t.Fatalf("task not done: %+v", got)
-	}
-	edited := e.lastEdited(t)
-	if edited.MessageID != 77 || !strings.HasPrefix(edited.Text, "✅ Todo:") || !strings.Contains(edited.Text, "1. Купить хлеб") || strings.Contains(edited.Text, "Позвонить") {
-		t.Fatalf("list after quick done = %+v", edited)
-	}
-	if e.lastAnswer(t) != "Готово ✅" {
-		t.Fatalf("answer = %q", e.lastAnswer(t))
-	}
-	cbs = e.lastEditedCallbacks(t)
-	assertHasCallback(t, cbs, fmt.Sprintf("qdone:%d:todo", task2.ID))
-	if hasString(cbs, fmt.Sprintf("qdone:%d:todo", task1.ID)) {
-		t.Fatalf("completed task still has button: %v", cbs)
+	for _, cb := range cbs {
+		if strings.HasPrefix(cb, "qdone:") {
+			t.Fatalf("todo list must not have quick-done buttons: %v", cbs)
+		}
 	}
 
-	// Open the task card.
+	// Open the task card directly from the task button.
 	e.press(t, 77, fmt.Sprintf("card:t:%d:todo", task2.ID))
-	card := e.lastEdited(t)
+	edited := e.lastEdited(t)
+	card := edited
 	for _, want := range []string{
 		fmt.Sprintf("📝 Задача #%d", task2.ID), "Купить хлеб", "Заметка: —", "Срок: не задан",
 		"Напоминание: нет", "Приоритет: обычный", "Повтор: нет", "Статус: открыта",
@@ -186,11 +174,12 @@ func TestTaskListQuickDoneAndCardNavigation(t *testing.T) {
 	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo:") {
 		t.Fatalf("nav todo = %q", e.lastEdited(t).Text)
 	}
-	assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("qdone:%d:todo", task2.ID))
+	assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("card:t:%d:todo", task2.ID))
 	e.press(t, 77, "nav:today")
-	if !strings.HasPrefix(e.lastEdited(t).Text, "📅 Сегодня") || !strings.Contains(e.lastEdited(t).Text, "На сегодня ничего нет.") {
+	if !strings.HasPrefix(e.lastEdited(t).Text, "📅 Сегодня") || !strings.Contains(e.lastEdited(t).Text, "1. 14.12.2026 18:00 — Позвонить") {
 		t.Fatalf("nav today = %q", e.lastEdited(t).Text)
 	}
+	assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("qdone:%d:today", task1.ID))
 	e.press(t, 77, "nav:week")
 	if !strings.HasPrefix(e.lastEdited(t).Text, "🗓 Ближайшие 7 дней") {
 		t.Fatalf("nav week = %q", e.lastEdited(t).Text)
@@ -551,30 +540,225 @@ func TestOwnerLabelsInListsCardsAndReminders(t *testing.T) {
 	_ = unknownAgentTask
 }
 
-func TestListLimitFifteenWithButtons(t *testing.T) {
+func TestTodoGroupedByDayAndPriority(t *testing.T) {
 	e := newEnv(t, 555)
+
+	overdueDue := mskAt(t, 2026, 12, 13, 9, 0)
+	todayNormalDue := mskAt(t, 2026, 12, 14, 18, 0)
+	todayCriticalDue := mskAt(t, 2026, 12, 14, 19, 0)
+	todayImportantDue := mskAt(t, 2026, 12, 14, 12, 0)
+	tomorrowMidnight := mskAt(t, 2026, 12, 15, 0, 0)
+	tomorrowDate := mskAt(t, 2026, 12, 15, 0, 0)
+	futureDue := mskAt(t, 2026, 12, 20, 12, 0)
+
+	overdue := e.addTask(t, store.TaskInput{Title: "Просроченная", DueAt: &overdueDue})
+	todayNormal := e.addTask(t, store.TaskInput{Title: "Обычная сегодня", DueAt: &todayNormalDue})
+	todayCritical := e.addTask(t, store.TaskInput{Title: "Критичная сегодня", DueAt: &todayCriticalDue, Priority: 2})
+	todayImportant := e.addTask(t, store.TaskInput{Title: "Важная сегодня", DueAt: &todayImportantDue, Priority: 1})
+	tomorrowMid := e.addTask(t, store.TaskInput{Title: "Полночь", DueAt: &tomorrowMidnight})
+	tomorrowDateOnly := e.addTask(t, store.TaskInput{Title: "Завтра вечером", DueAt: &tomorrowDate, DueDateOnly: true})
+	future := e.addTask(t, store.TaskInput{Title: "Будущая важная", DueAt: &futureDue, Priority: 1})
+	noDateImportant := e.addTask(t, store.TaskInput{Title: "Важная без срока", Priority: 1})
+	noDateNormal := e.addTask(t, store.TaskInput{Title: "Обычная без срока"})
+
+	e.say(t, btnTodo)
+	text := e.lastText(t)
+	if !strings.HasPrefix(text, "✅ Todo:\nПриоритет: 🔴 критический · 🟠 важный · ⚪ обычный") {
+		t.Fatalf("todo header/legend = %q", text)
+	}
+	if strings.Contains(text, "страница") {
+		t.Fatalf("single page must not show pagination header:\n%s", text)
+	}
+
+	ordered := []string{
+		"⚠️ 13.12.2026 (вс) — просрочено",
+		"1. ⚪ Просроченная — до 13.12.2026 09:00 (просрочено)",
+		"📅 14.12.2026 (пн) — сегодня",
+		"2. 🔴 Критичная сегодня — до 14.12.2026 19:00",
+		"3. 🟠 Важная сегодня — до 14.12.2026 12:00",
+		"4. ⚪ Обычная сегодня — до 14.12.2026 18:00",
+		"📅 15.12.2026 (вт) — завтра",
+		"5. ⚪ Полночь — до 15.12.2026 00:00",
+		"6. ⚪ Завтра вечером — до 15.12.2026",
+		"📅 20.12.2026 (вс)",
+		"7. 🟠 Будущая важная — до 20.12.2026 12:00",
+		"Без срока",
+		"8. 🟠 Важная без срока",
+		"9. ⚪ Обычная без срока",
+	}
+	last := -1
+	for _, want := range ordered {
+		idx := strings.Index(text, want)
+		if idx < 0 {
+			t.Fatalf("todo view missing %q:\n%s", want, text)
+		}
+		if idx <= last {
+			t.Fatalf("todo view out of order at %q:\n%s", want, text)
+		}
+		last = idx
+	}
+
+	cbs := e.lastSentCallbacks(t)
+	expectedCallbacks := []string{
+		fmt.Sprintf("card:t:%d:todo", overdue.ID),
+		fmt.Sprintf("card:t:%d:todo", todayCritical.ID),
+		fmt.Sprintf("card:t:%d:todo", todayImportant.ID),
+		fmt.Sprintf("card:t:%d:todo", todayNormal.ID),
+		fmt.Sprintf("card:t:%d:todo", tomorrowMid.ID),
+		fmt.Sprintf("card:t:%d:todo", tomorrowDateOnly.ID),
+		fmt.Sprintf("card:t:%d:todo", future.ID),
+		fmt.Sprintf("card:t:%d:todo", noDateImportant.ID),
+		fmt.Sprintf("card:t:%d:todo", noDateNormal.ID),
+	}
+	if len(cbs) != len(expectedCallbacks) {
+		t.Fatalf("todo callbacks = %v, want %v", cbs, expectedCallbacks)
+	}
+	for i, want := range expectedCallbacks {
+		if cbs[i] != want {
+			t.Fatalf("todo callback %d = %q, want %q (all: %v)", i, cbs[i], want, cbs)
+		}
+	}
+	if strings.Contains(e.lastMarkup(t), "qdone:") {
+		t.Fatalf("todo must not have quick-done buttons: %s", e.lastMarkup(t))
+	}
+
+	// The task button opens the card directly, with Todo as the back target.
+	e.press(t, 81, expectedCallbacks[1])
+	if !strings.Contains(e.lastEdited(t).Text, fmt.Sprintf("📝 Задача #%d\nКритичная сегодня", todayCritical.ID)) || !strings.Contains(e.lastEdited(t).Text, "Приоритет: критический") {
+		t.Fatalf("card opened from task button = %q", e.lastEdited(t).Text)
+	}
+	assertHasCallback(t, e.lastEditedCallbacks(t), "nav:todo")
+}
+
+func TestTodoPaginationPreservesPageThroughCardAndDeletion(t *testing.T) {
+	e := newEnv(t, 555)
+	tasks := make([]*store.Task, 0, 18)
+	for i := 1; i <= 18; i++ {
+		tasks = append(tasks, e.addTask(t, store.TaskInput{Title: fmt.Sprintf("Задача %02d", i)}))
+	}
+	e.say(t, btnTodo)
+	e.press(t, 82, "nav:todo_p2")
+	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo: страница 2 из 2 (всего 18)") {
+		t.Fatalf("page 2 initial = %q", e.lastEdited(t).Text)
+	}
+
+	// Open a task from page 2, complete it from the card: all card callbacks keep todo_p2.
+	task16 := tasks[15]
+	e.press(t, 82, fmt.Sprintf("card:t:%d:todo_p2", task16.ID))
+	card := e.lastEdited(t)
+	if !strings.Contains(card.Text, fmt.Sprintf("📝 Задача #%d", task16.ID)) {
+		t.Fatalf("task card from page 2 = %q", card.Text)
+	}
+	assertHasCallback(t, e.lastEditedCallbacks(t), "nav:todo_p2")
+	assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("a:tdone:%d:todo_p2", task16.ID))
+	e.press(t, 82, fmt.Sprintf("a:tdone:%d:todo_p2", task16.ID))
+	if !strings.Contains(e.lastEdited(t).Text, "Статус: выполнена") {
+		t.Fatalf("card after done from page 2 = %q", e.lastEdited(t).Text)
+	}
+	assertHasCallback(t, e.lastEditedCallbacks(t), "nav:todo_p2")
+
+	// Back from the card returns to page 2 (now 17 open tasks, numbering 16..17).
+	e.press(t, 82, "nav:todo_p2")
+	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo: страница 2 из 2 (всего 17)") || !strings.Contains(e.lastEdited(t).Text, "16. ⚪ Задача 17") || !strings.Contains(e.lastEdited(t).Text, "17. ⚪ Задача 18") {
+		t.Fatalf("page 2 after done = %q", e.lastEdited(t).Text)
+	}
+
+	// Delete tasks 17 and 18 via their cards using origin todo_p2.
+	for _, idx := range []int{16, 17} {
+		id := tasks[idx].ID
+		e.press(t, 82, fmt.Sprintf("card:t:%d:todo_p2", id))
+		assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("del:t:%d:todo_p2", id))
+		e.press(t, 82, fmt.Sprintf("del:t:%d:todo_p2", id))
+		assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("delok:t:%d:todo_p2", id))
+		e.press(t, 82, fmt.Sprintf("delok:t:%d:todo_p2", id))
+	}
+	// 15 tasks left: page 2 no longer exists, so Todo clamps to page 1 without pagination.
+	text := e.lastEdited(t).Text
+	if !strings.HasPrefix(text, "✅ Todo:\nПриоритет:") || strings.Contains(text, "страница") {
+		t.Fatalf("todo after deleting page 2 = %q", text)
+	}
+	if !strings.Contains(text, "1. ⚪ Задача 01") || !strings.Contains(text, "15. ⚪ Задача 15") {
+		t.Fatalf("clamped page content = %q", text)
+	}
+	cbs := e.lastEditedCallbacks(t)
+	for _, cb := range cbs {
+		if strings.HasPrefix(cb, "nav:") {
+			t.Fatalf("no pagination controls expected on single page: %v", cbs)
+		}
+	}
+	assertHasCallback(t, cbs, fmt.Sprintf("card:t:%d:todo", tasks[0].ID))
+}
+
+func TestTodoPaginationAndTaskButtons(t *testing.T) {
+	e := newEnv(t, 555)
+	tasks := make([]*store.Task, 0, 17)
 	for i := 1; i <= 17; i++ {
-		e.addTask(t, store.TaskInput{Title: fmt.Sprintf("Задача %02d", i)})
+		tasks = append(tasks, e.addTask(t, store.TaskInput{Title: fmt.Sprintf("Задача %02d", i)}))
 	}
 	e.say(t, btnTodo)
 	text := e.lastText(t)
-	if !strings.Contains(text, "1. Задача 01") || !strings.Contains(text, "15. Задача 15") {
+	if !strings.HasPrefix(text, "✅ Todo: страница 1 из 2 (всего 17)") {
+		t.Fatalf("page 1 header = %q", text)
+	}
+	if !strings.Contains(text, "1. ⚪ Задача 01") || !strings.Contains(text, "15. ⚪ Задача 15") {
 		t.Fatalf("first 15 tasks missing:\n%s", text)
 	}
 	if strings.Contains(text, "Задача 16") || strings.Contains(text, "Задача 17") {
-		t.Fatalf("tasks beyond limit shown:\n%s", text)
-	}
-	if !strings.Contains(text, "…и ещё 2 (показаны первые 15)") {
-		t.Fatalf("limit note missing:\n%s", text)
+		t.Fatalf("tasks of page 2 shown on page 1:\n%s", text)
 	}
 	cbs := e.lastSentCallbacks(t)
-	qdoneCount := 0
+	taskButtons := 0
 	for _, cb := range cbs {
+		if strings.HasPrefix(cb, "card:t:") {
+			taskButtons++
+		}
 		if strings.HasPrefix(cb, "qdone:") {
-			qdoneCount++
+			t.Fatalf("todo must not have quick-done buttons: %v", cbs)
 		}
 	}
-	if qdoneCount != 15 {
-		t.Fatalf("qdone buttons = %d, want 15", qdoneCount)
+	if taskButtons != 15 {
+		t.Fatalf("task buttons on page 1 = %d, want 15", taskButtons)
+	}
+	assertHasCallback(t, cbs, "nav:todo_p2")
+	if hasString(cbs, "nav:todo") {
+		t.Fatalf("page 1 must not have Back button: %v", cbs)
+	}
+	assertHasCallback(t, cbs, fmt.Sprintf("card:t:%d:todo", tasks[0].ID))
+
+	// Forward to page 2 edits the same message and keeps global numbering.
+	e.press(t, 80, "nav:todo_p2")
+	edited := e.lastEdited(t)
+	if edited.MessageID != 80 || !strings.HasPrefix(edited.Text, "✅ Todo: страница 2 из 2 (всего 17)") {
+		t.Fatalf("page 2 edit = %+v", edited)
+	}
+	if !strings.Contains(edited.Text, "16. ⚪ Задача 16") || !strings.Contains(edited.Text, "17. ⚪ Задача 17") || strings.Contains(edited.Text, "Задача 15") {
+		t.Fatalf("page 2 text = %q", edited.Text)
+	}
+	cbs = e.lastEditedCallbacks(t)
+	assertHasCallback(t, cbs, fmt.Sprintf("card:t:%d:todo_p2", tasks[15].ID))
+	assertHasCallback(t, cbs, fmt.Sprintf("card:t:%d:todo_p2", tasks[16].ID))
+	assertHasCallback(t, cbs, "nav:todo")
+	if hasString(cbs, "nav:todo_p2") {
+		t.Fatalf("page 2 must not have Forward button: %v", cbs)
+	}
+	if len(cbs) != 3 {
+		t.Fatalf("page 2 callbacks = %v, want 2 task buttons + Back", cbs)
+	}
+
+	// Back to page 1.
+	e.press(t, 80, "nav:todo")
+	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo: страница 1 из 2 (всего 17)") {
+		t.Fatalf("back to page 1 = %q", e.lastEdited(t).Text)
+	}
+
+	// Page > last is clamped to the last page.
+	e.press(t, 80, "nav:todo_p99")
+	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo: страница 2 из 2 (всего 17)") {
+		t.Fatalf("out-of-range page = %q", e.lastEdited(t).Text)
+	}
+	// Invalid page token falls back to page 1.
+	e.press(t, 80, "nav:todo_pX")
+	if !strings.HasPrefix(e.lastEdited(t).Text, "✅ Todo: страница 1 из 2 (всего 17)") {
+		t.Fatalf("invalid page = %q", e.lastEdited(t).Text)
 	}
 }
