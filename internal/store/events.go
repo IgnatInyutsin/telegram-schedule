@@ -443,35 +443,29 @@ func (s *Store) generateNextForSeries(seriesID int64, now time.Time) (*Event, er
 	}
 	defer tx.Rollback()
 
-	var latestStr string
-	err = tx.QueryRow(`SELECT start_at FROM events WHERE series_id = ? AND repeat != '' ORDER BY start_at DESC LIMIT 1`, seriesID).Scan(&latestStr)
+	// Use the latest occurrence of the series as the template, so edits made to
+	// the current occurrence (duration, title, notes, reminder, repeat, etc.)
+	// carry over to the next one.
+	latest, err := scanEvent(tx.QueryRow(`SELECT `+eventColumns+` FROM events WHERE series_id = ? AND repeat != '' ORDER BY start_at DESC LIMIT 1`, seriesID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	latest, err := parseTime(latestStr)
-	if err != nil {
-		return nil, err
+	if latest.Status != EventScheduled {
+		return nil, nil
 	}
 	// The next occurrence is already scheduled.
-	if latest.After(now) {
+	if latest.StartAt.After(now) {
 		return nil, nil
 	}
-	template, err := scanEvent(tx.QueryRow(`SELECT `+eventColumns+` FROM events WHERE series_id = ? AND repeat != '' ORDER BY start_at ASC LIMIT 1`, seriesID))
-	if err != nil {
-		return nil, err
-	}
-	if template.Status != EventScheduled {
-		return nil, nil
-	}
-	next, err := AddPeriod(latest, template.Repeat, s.loc)
+	next, err := AddPeriod(latest.StartAt, latest.Repeat, s.loc)
 	if err != nil {
 		return nil, err
 	}
 	for !next.After(now) {
-		next, err = AddPeriod(next, template.Repeat, s.loc)
+		next, err = AddPeriod(next, latest.Repeat, s.loc)
 		if err != nil {
 			return nil, err
 		}
@@ -486,14 +480,14 @@ func (s *Store) generateNextForSeries(seriesID int64, now time.Time) (*Event, er
 		return nil, nil
 	}
 	var end *time.Time
-	if template.EndAt != nil {
-		dur := template.EndAt.Sub(template.StartAt)
+	if latest.EndAt != nil {
+		dur := latest.EndAt.Sub(latest.StartAt)
 		e := next.Add(dur)
 		end = &e
 	}
 	res, err := tx.Exec(`INSERT INTO events(title, notes, start_at, end_at, all_day, remind_before_minutes, status, repeat, series_id, created_at, owner, owner_label)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		template.Title, template.Notes, fmtTime(next), fmtTimePtr(end), boolInt(template.AllDay), nullIntPtr(template.RemindBeforeMinutes), EventScheduled, template.Repeat, seriesID, fmtTime(now), template.Owner, template.OwnerLabel)
+		latest.Title, latest.Notes, fmtTime(next), fmtTimePtr(end), boolInt(latest.AllDay), nullIntPtr(latest.RemindBeforeMinutes), EventScheduled, latest.Repeat, seriesID, fmtTime(now), latest.Owner, latest.OwnerLabel)
 	if err != nil {
 		return nil, err
 	}
@@ -501,9 +495,9 @@ func (s *Store) generateNextForSeries(seriesID int64, now time.Time) (*Event, er
 	if err != nil {
 		return nil, err
 	}
-	if template.RemindBeforeMinutes != nil {
-		fireAt := next.Add(-time.Duration(*template.RemindBeforeMinutes) * time.Minute)
-		if _, err := insertReminderTx(tx, template.Title, fireAt, KindEvent, nil, &newID, template.Owner, template.OwnerLabel, now); err != nil {
+	if latest.RemindBeforeMinutes != nil {
+		fireAt := next.Add(-time.Duration(*latest.RemindBeforeMinutes) * time.Minute)
+		if _, err := insertReminderTx(tx, latest.Title, fireAt, KindEvent, nil, &newID, latest.Owner, latest.OwnerLabel, now); err != nil {
 			return nil, err
 		}
 	}

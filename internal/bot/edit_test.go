@@ -378,6 +378,114 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	}
 }
 
+func TestEditEventEndTimeOnlyUsesEventStartDay(t *testing.T) {
+	e := newEnv(t, 555) // now = 2026-12-14 10:00 MSK
+	now := e.now
+
+	// Future event: "12:30" means the same day as the event start (20.12).
+	futureStart := mskAt(t, 2026, 12, 20, 10, 0)
+	futureEnd := mskAt(t, 2026, 12, 20, 11, 0)
+	futureEv, err := e.st.CreateEvent(store.EventInput{Title: "Событие в будущем", StartAt: futureStart, EndAt: &futureEnd}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const msgID = 75
+	e.press(t, msgID, fmt.Sprintf("card:e:%d:events", futureEv.ID))
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", futureEv.ID))
+	if got := e.lastEdited(t).Text; !strings.Contains(got, "в тот же день, что и начало") {
+		t.Fatalf("end prompt hint = %q", got)
+	}
+	e.say(t, "12:30")
+	card := e.lastEdited(t)
+	if card.ParseMode != "HTML" || !strings.Contains(card.Text, "📅 Когда: 20 декабря 2026, 10:00–12:30") {
+		t.Fatalf("event card after time-only end = %+v", card)
+	}
+	got, _ := e.st.GetEvent(futureEv.ID)
+	if got.EndAt == nil || !got.EndAt.Equal(mskAt(t, 2026, 12, 20, 12, 30)) {
+		t.Fatalf("stored end = %v", got.EndAt)
+	}
+	if e.bot.getEditState(555) != nil {
+		t.Fatal("edit state not cleared")
+	}
+
+	// Event earlier today: "09:30" is after its 08:00 start even though it is
+	// already in the past relative to now (10:01) — it must stay today.
+	todayStart := mskAt(t, 2026, 12, 14, 8, 0)
+	todayEnd := mskAt(t, 2026, 12, 14, 9, 0)
+	todayEv, err := e.st.CreateEvent(store.EventInput{Title: "Утреннее событие", StartAt: todayStart, EndAt: &todayEnd}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.press(t, msgID, fmt.Sprintf("card:e:%d:events", todayEv.ID))
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", todayEv.ID))
+	e.say(t, "09:30")
+	got, _ = e.st.GetEvent(todayEv.ID)
+	if got.EndAt == nil || !got.EndAt.Equal(mskAt(t, 2026, 12, 14, 9, 30)) {
+		t.Fatalf("today end = %v, want 14.12 09:30", got.EndAt)
+	}
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 14 декабря 2026, 08:00–09:30") {
+		t.Fatalf("today card = %q", e.lastEdited(t).Text)
+	}
+
+	// Event tomorrow: "11:30" must be tomorrow, not today.
+	tomorrowStart := mskAt(t, 2026, 12, 15, 10, 0)
+	tomorrowEnd := mskAt(t, 2026, 12, 15, 11, 0)
+	tomorrowEv, err := e.st.CreateEvent(store.EventInput{Title: "Завтрашнее событие", StartAt: tomorrowStart, EndAt: &tomorrowEnd}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.press(t, msgID, fmt.Sprintf("card:e:%d:events", tomorrowEv.ID))
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", tomorrowEv.ID))
+	e.say(t, "в 11:30")
+	got, _ = e.st.GetEvent(tomorrowEv.ID)
+	if got.EndAt == nil || !got.EndAt.Equal(mskAt(t, 2026, 12, 15, 11, 30)) {
+		t.Fatalf("tomorrow end = %v, want 15.12 11:30", got.EndAt)
+	}
+
+	// Time before start on the same day is rejected and keeps the dialog open.
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", futureEv.ID))
+	e.say(t, "09:00")
+	if got := e.lastEdited(t).Text; !strings.Contains(got, "Не получилось") || !strings.Contains(got, "after start") {
+		t.Fatalf("before start error = %q", got)
+	}
+	if e.bot.getEditState(555) == nil {
+		t.Fatal("edit state lost after invalid end")
+	}
+	e.say(t, "11:30")
+	got, _ = e.st.GetEvent(futureEv.ID)
+	if got.EndAt == nil || !got.EndAt.Equal(mskAt(t, 2026, 12, 20, 11, 30)) {
+		t.Fatalf("end after retry = %v", got.EndAt)
+	}
+	if e.bot.getEditState(555) != nil {
+		t.Fatal("edit state not cleared after valid end")
+	}
+
+	// Invalid clock value.
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", futureEv.ID))
+	e.say(t, "25:00")
+	if got := e.lastEdited(t).Text; !strings.Contains(got, "Не получилось") || !strings.Contains(got, "Некорректное время") {
+		t.Fatalf("invalid clock error = %q", got)
+	}
+	e.say(t, "12:00")
+	// All-day event: time-only end is rejected with a date hint.
+	allDayStart := mskAt(t, 2026, 12, 20, 0, 0)
+	allDayEv, err := e.st.CreateEvent(store.EventInput{Title: "Весь день", StartAt: allDayStart, AllDay: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.press(t, msgID, fmt.Sprintf("card:e:%d:events", allDayEv.ID))
+	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:events", allDayEv.ID))
+	e.say(t, "12:00")
+	if got := e.lastEdited(t).Text; !strings.Contains(got, "Не получилось") || !strings.Contains(got, "укажите дату окончания") {
+		t.Fatalf("all-day time-only end error = %q", got)
+	}
+	e.say(t, "25.12")
+	got, _ = e.st.GetEvent(allDayEv.ID)
+	if got.EndAt == nil || !got.EndAt.Equal(mskAt(t, 2026, 12, 25, 0, 0)) {
+		t.Fatalf("all-day end = %v", got.EndAt)
+	}
+}
+
 func TestEditReminderFieldsAndAttachedRestrictions(t *testing.T) {
 	e := newEnv(t, 555)
 	rem, err := e.st.CreateReminder("исходное напоминание", mskAt(t, 2026, 12, 14, 12, 0), e.now)

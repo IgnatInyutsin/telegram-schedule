@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +13,8 @@ import (
 	"github.com/ignat/telegram-schedule/internal/store"
 	"github.com/ignat/telegram-schedule/internal/telegram"
 )
+
+var reTimeOnlyInput = regexp.MustCompile(`^(?:в\s+|к\s+)?(\d{1,2}):(\d{2})$`)
 
 // parseWhen parses a date/time expression without a title (edit prompts).
 // The parser expects a non-empty title, so a dummy word is appended.
@@ -72,7 +76,7 @@ func editPrompt(kind, field string) string {
 	case "e:start":
 		return "Введите новое начало события.\nПримеры: «завтра 10:00», «20.12 15:00», «20.12» (весь день)."
 	case "e:end":
-		return "Введите новый конец события (позже начала).\nПример: «завтра 11:00».\nЧтобы убрать конец, отправьте «убрать»."
+		return "Введите новый конец события (позже начала).\nПример: «завтра 11:00».\nЕсли указать только время (например «11:30»), оно будет в тот же день, что и начало события.\nЧтобы убрать конец, отправьте «убрать»."
 	case "r:text":
 		return "Введите новый текст напоминания:"
 	case "r:time":
@@ -236,6 +240,24 @@ func (b *Bot) applyEdit(st editState, text string) error {
 		case "end":
 			if clear {
 				_, err := b.st.UpdateEvent(st.ID, store.EventPatch{EndAt: store.OptionalTime{Set: true, Value: nil}}, now)
+				return err
+			}
+			ev, err := b.st.GetEvent(st.ID)
+			if err != nil {
+				return err
+			}
+			// Time without a date means the same calendar day as the event start.
+			if sm := reTimeOnlyInput.FindStringSubmatch(trimmed); sm != nil {
+				h, _ := strconv.Atoi(sm[1])
+				min, _ := strconv.Atoi(sm[2])
+				if h > 23 || min > 59 {
+					return fmt.Errorf("некорректное время: %s", strings.TrimSpace(text))
+				}
+				if ev.AllDay {
+					return fmt.Errorf("для события весь день укажите дату окончания, например «25.12»")
+				}
+				end := localDateTimeAt(localDateOnly(ev.StartAt, b.loc), h, min, b.loc)
+				_, err = b.st.UpdateEvent(st.ID, store.EventPatch{EndAt: store.OptionalTime{Set: true, Value: &end}}, now)
 				return err
 			}
 			p, err := parseWhen(text, now, b.loc)
