@@ -99,11 +99,11 @@ func TestTodayUpcomingTodoViews(t *testing.T) {
 	}
 	for _, want := range []string{
 		"⚠️ Просрочено:\n1. 13.12.2026 18:00 — Старое дело",
-		"🗓 События:\n2. 14.12.2026 15:00–16:00 — Врач",
+		"🗓 События:\n2. 🕒 15:00–16:00 — Врач · ⏱ 1 ч",
 		"✅ Задачи:",
 		"3. 14.12.2026 18:00 — Позвонить",
 		"4. 14.12.2026 — Отчёт сегодня",
-		"⏰ Напоминания:\n5. 14.12.2026 20:00 — позвонить",
+		"⏰ Напоминания:\n5. 🕒 14 декабря, 20:00 — позвонить",
 	} {
 		if !strings.Contains(today, want) {
 			t.Fatalf("today view missing %q:\n%s", want, today)
@@ -118,26 +118,61 @@ func TestTodayUpcomingTodoViews(t *testing.T) {
 		t.Fatalf("today reply missing inline actions: %s", e.lastMarkup(t))
 	}
 
-	// Upcoming 7 days.
+	// Upcoming 7 days: HTML, grouped by day, sections for events/tasks/reminders, paginated.
 	e.say(t, btnUpcoming)
-	week := e.lastText(t)
-	if !strings.HasPrefix(week, "🗓 Ближайшие 7 дней (14.12–20.12)") {
+	weekMsg := e.lastSent(t)
+	if weekMsg.ParseMode != "HTML" {
+		t.Fatalf("week parse mode = %q", weekMsg.ParseMode)
+	}
+	week := weekMsg.Text
+	if !strings.HasPrefix(week, "🗓 <b>Ближайшие</b> · 14–20 декабря 2026 · страница 1 из 2 (всего 10)") {
 		t.Fatalf("week header = %q", week)
 	}
 	for _, want := range []string{
-		"13.12.2026 18:00 — Старое дело",
-		"15.12.2026 10:00 — Созвон",
-		"16.12.2026 (весь день) — Отпуск",
-		"15.12.2026 09:00 — Зарядка 🔁",
-		"15.12.2026 — Купить подарок",
-		"15.12.2026 09:00 — проснуться",
+		"⚠️ <b>Просрочено</b>",
+		"📝 <b>Просроченные задачи:</b>",
+		"⚪ <b>Старое дело</b> · до 13 декабря 2026, 18:00 · ⚠️ просрочено",
+		"📅 <b>Сегодня, 14 декабря (пн)</b>",
+		"🗓 <b>События:</b>",
+		"🕒 15:00–16:00 · <b>Врач</b>",
+		"⏱ 1 ч",
+		"✅ <b>Задачи:</b>",
+		"⚪ <b>Позвонить</b> · до 14 декабря 2026, 18:00",
+		"⚪ <b>Отчёт сегодня</b> · до 14 декабря 2026 (до конца дня)",
+		"⏰ <b>Напоминания:</b>",
+		"🕒 20:00 · <b>позвонить</b>",
+		"📅 <b>Завтра, 15 декабря (вт)</b>",
+		"🕒 09:00 · <b>Зарядка</b>",
+		"🔁 ежедневно",
+		"🕒 10:00 · <b>Созвон</b>",
+		"⚪ <b>Купить подарок</b> · до 15 декабря 2026 (до конца дня)",
 	} {
 		if !strings.Contains(week, want) {
 			t.Fatalf("week view missing %q:\n%s", want, week)
 		}
 	}
-	if strings.Contains(week, "Отменено") || strings.Contains(week, "Сделано") || strings.Contains(week, "Когда-нибудь") {
-		t.Fatalf("week view contains hidden items:\n%s", week)
+	for _, unwanted := range []string{"Отменено", "Сделано", "Когда-нибудь", "проснуться", "Отпуск"} {
+		if strings.Contains(week, unwanted) {
+			t.Fatalf("week page 1 unexpectedly contains %q:\n%s", unwanted, week)
+		}
+	}
+	weekCbs := callbacksOf(t, weekMsg.Markup)
+	assertHasCallback(t, weekCbs, "nav:week_p2")
+	assertHasCallback(t, weekCbs, "card:t:1:week")
+	// Page 2 has the remaining reminder and all-day event.
+	e.press(t, weekMsg.MessageID, "nav:week_p2")
+	week2 := e.lastEdited(t)
+	if week2.ParseMode != "HTML" || !strings.HasPrefix(week2.Text, "🗓 <b>Ближайшие</b> · 14–20 декабря 2026 · страница 2 из 2 (всего 10)") {
+		t.Fatalf("week page 2 = %+v", week2)
+	}
+	for _, want := range []string{"🕒 09:00 · <b>проснуться</b>", "📅 <b>16 декабря (ср)</b>", "🌞 Весь день · <b>Отпуск</b>"} {
+		if !strings.Contains(week2.Text, want) {
+			t.Fatalf("week page 2 missing %q:\n%s", want, week2.Text)
+		}
+	}
+	assertHasCallback(t, callbacksOf(t, week2.Markup), "nav:week")
+	if hasString(callbacksOf(t, week2.Markup), "nav:week_p2") {
+		t.Fatalf("page 2 has forward button: %s", week2.Markup)
 	}
 
 	// Todo list groups tasks by due day and shows priorities; undated tasks go last.
@@ -191,10 +226,9 @@ func TestEmptyViews(t *testing.T) {
 	}
 }
 
-func TestAddDialogTaskFlow(t *testing.T) {
+func TestAddDialogTaskWizardIntegration(t *testing.T) {
 	e := newEnv(t, 555)
 
-	// Open the dialog and choose a task.
 	e.say(t, btnAdd)
 	if got := e.lastText(t); got != "Что добавить?" {
 		t.Fatalf("start add = %q", got)
@@ -203,74 +237,66 @@ func TestAddDialogTaskFlow(t *testing.T) {
 		t.Fatalf("type menu = %s", e.lastMarkup(t))
 	}
 	e.say(t, btnAddTask)
-	if got := e.lastText(t); !strings.Contains(got, "Введите задачу") {
+	if got := e.lastText(t); !strings.Contains(got, "Опишите задачу") {
 		t.Fatalf("task prompt = %q", got)
 	}
 	if !strings.Contains(e.lastMarkup(t), btnCancel) {
 		t.Fatalf("input prompt must offer cancel: %s", e.lastMarkup(t))
 	}
 
-	// Valid task with time.
+	// Phrase starts the task constructor preview (no immediate creation).
 	e.say(t, "завтра 10:00 врач")
-	msg := e.lastText(t)
-	if !strings.Contains(msg, "✅ Задача добавлена: врач") || !strings.Contains(msg, "Срок: 15.12.2026 10:00") {
-		t.Fatalf("task confirmation = %q", msg)
+	preview := e.lastSent(t)
+	if preview.ParseMode != "HTML" {
+		t.Fatalf("task preview parse mode = %q", preview.ParseMode)
+	}
+	for _, want := range []string{"📝 <b>Новое задание</b>", "Название: <b>врач</b>", "📅 Срок: 15 декабря 2026, 10:00", "⏰ Напоминание: нет", "🔁 Повтор: нет", "🏷 Приоритет: ⚪ обычный"} {
+		if !strings.Contains(preview.Text, want) {
+			t.Fatalf("task preview missing %q:\n%s", want, preview.Text)
+		}
 	}
 	if e.bot.getAddState(555) != nil {
-		t.Fatal("add state not cleared after success")
+		t.Fatal("add state not cleared after preview")
 	}
-	if !strings.Contains(e.lastMarkup(t), `"keyboard"`) || !strings.Contains(e.lastMarkup(t), btnToday) {
-		t.Fatalf("main menu not restored: %s", e.lastMarkup(t))
+	if e.bot.getTaskWizard(555) == nil {
+		t.Fatal("task wizard state missing")
+	}
+	if todos, _ := e.st.ListTodos(); len(todos) != 0 {
+		t.Fatalf("task created before confirmation: %+v", todos)
+	}
+	cbs := e.lastSentCallbacks(t)
+	for _, want := range []string{"twiz:save", "twiz:cancel", "twiz:field:title", "twiz:field:notes", "twiz:field:due", "twiz:field:time", "twiz:field:remind", "twiz:field:repeat", "twiz:priority"} {
+		assertHasCallback(t, cbs, want)
+	}
+	// Confirm creation.
+	e.press(t, preview.MessageID, "twiz:save")
+	if e.lastAnswer(t) != "Задача создана" {
+		t.Fatalf("save answer = %q", e.lastAnswer(t))
+	}
+	if e.bot.getTaskWizard(555) != nil {
+		t.Fatal("task wizard not cleared after save")
+	}
+	confirm := e.lastSent(t)
+	if confirm.ParseMode != "HTML" || !strings.Contains(confirm.Text, "✅ Задача создана") || !strings.Contains(confirm.Text, "📝 <b>врач</b>") || !strings.Contains(confirm.Text, "📅 Срок: 15 декабря 2026, 10:00") {
+		t.Fatalf("task confirmation = %+v", confirm)
+	}
+	if !strings.Contains(string(confirm.Markup), btnToday) || !strings.Contains(string(confirm.Markup), btnTodo) {
+		t.Fatalf("main menu not restored: %s", confirm.Markup)
 	}
 	todos, _ := e.st.ListTodos()
 	if len(todos) != 1 || todos[0].Title != "врач" || todos[0].DueAt == nil || !todos[0].DueAt.Equal(mskAt(t, 2026, 12, 15, 10, 0)) || todos[0].DueDateOnly || todos[0].RemindAt != nil {
 		t.Fatalf("stored task = %+v", todos)
 	}
 
-	// Task without a date has no deadline.
+	// Date-only deadline.
 	e.say(t, btnAdd)
 	e.say(t, btnAddTask)
-	e.say(t, "купить хлеб")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "✅ Задача добавлена: купить хлеб") || strings.Contains(msg, "Срок:") {
-		t.Fatalf("undated confirmation = %q", msg)
-	}
-
-	// Repeating task: time-only 09:00 is already past at 10:00, so tomorrow 09:00.
-	e.say(t, btnAdd)
-	e.say(t, btnAddTask)
-	e.say(t, "ежедневно зарядка 09:00")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "✅ Задача добавлена: зарядка") || !strings.Contains(msg, "Срок: 15.12.2026 09:00") || !strings.Contains(msg, "Повтор: ежедневно") {
-		t.Fatalf("repeat confirmation = %q", msg)
-	}
-	todos, _ = e.st.ListTodos()
-	var repeated *store.Task
-	for _, task := range todos {
-		if task.Title == "зарядка" {
-			repeated = task
-		}
-	}
-	if repeated == nil || repeated.Repeat != "daily" || repeated.DueAt == nil || !repeated.DueAt.Equal(mskAt(t, 2026, 12, 15, 9, 0)) {
-		t.Fatalf("repeated task = %+v", repeated)
-	}
-
-	// Validation error keeps the dialog open so the user can retry.
-	e.say(t, btnAdd)
-	e.say(t, btnAddTask)
-	e.say(t, "сегодня 09:00 врач")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "Время уже прошло") || !strings.Contains(msg, "Попробуйте ещё раз") {
-		t.Fatalf("past time error = %q", msg)
-	}
-	if st := e.bot.getAddState(555); st == nil || st.Step != addStepInput || st.Kind != kindTask {
-		t.Fatalf("state after error = %+v", st)
-	}
 	e.say(t, "завтра врач")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "✅ Задача добавлена: врач") || !strings.Contains(msg, "Срок: 15.12.2026") || strings.Contains(msg, "Срок: 15.12.2026 00:00") {
-		t.Fatalf("date-only confirmation = %q", msg)
+	preview = e.lastSent(t)
+	if !strings.Contains(preview.Text, "📅 Срок: 15 декабря 2026 (до конца дня)") {
+		t.Fatalf("date-only preview = %q", preview.Text)
 	}
+	e.press(t, preview.MessageID, "twiz:save")
 	todos, _ = e.st.ListTodos()
 	var dateOnly *store.Task
 	for _, task := range todos {
@@ -282,18 +308,20 @@ func TestAddDialogTaskFlow(t *testing.T) {
 		t.Fatalf("date-only task = %+v", dateOnly)
 	}
 
-	// Repeat without any time is rejected politely and keeps the dialog open.
+	// Phrase validation error keeps the add dialog open for retry.
 	e.say(t, btnAdd)
 	e.say(t, btnAddTask)
+	e.say(t, "сегодня 09:00 врач")
+	if got := e.lastText(t); !strings.Contains(got, "Не понял") || !strings.Contains(got, "Время уже прошло") {
+		t.Fatalf("past time error = %q", got)
+	}
+	if st := e.bot.getAddState(555); st == nil || st.Step != addStepInput || st.Kind != kindTask {
+		t.Fatalf("state after error = %+v", st)
+	}
 	e.say(t, "ежедневно купить хлеб")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "Для повторяющейся задачи укажите дату или время") {
-		t.Fatalf("repeat without date error = %q", msg)
+	if got := e.lastText(t); !strings.Contains(got, "Для повторяющейся задачи") {
+		t.Fatalf("repeat without date error = %q", got)
 	}
-	if st := e.bot.getAddState(555); st == nil || st.Step != addStepInput {
-		t.Fatalf("state after repeat error = %+v", st)
-	}
-	// Cancel the dialog.
 	e.say(t, btnCancel)
 	if got := e.lastText(t); got != "Отмена." {
 		t.Fatalf("cancel = %q", got)
@@ -315,7 +343,7 @@ func TestAddDialogTaskFlow(t *testing.T) {
 		t.Fatalf("state after unknown type = %+v", st)
 	}
 
-	// Main menu navigation closes an open dialog.
+	// Main menu navigation closes the add dialog.
 	e.say(t, btnAddTask)
 	if st := e.bot.getAddState(555); st == nil || st.Step != addStepInput {
 		t.Fatalf("state not in input: %+v", st)
@@ -329,98 +357,61 @@ func TestAddDialogTaskFlow(t *testing.T) {
 	}
 }
 
-func TestAddDialogEventAndReminderFlows(t *testing.T) {
+func TestAddDialogReminderWizardIntegration(t *testing.T) {
 	e := newEnv(t, 555)
 
-	// Timed event.
-	e.say(t, btnAdd)
-	e.say(t, btnAddEvent)
-	if got := e.lastText(t); !strings.Contains(got, "Введите событие") {
-		t.Fatalf("event prompt = %q", got)
-	}
-	e.say(t, "завтра 10:00 врач")
-	msg := e.lastText(t)
-	if !strings.Contains(msg, "✅ Событие добавлено: врач") || !strings.Contains(msg, "Когда: 15.12.2026 10:00") {
-		t.Fatalf("event confirmation = %q", msg)
-	}
-	events, _ := e.st.ListEvents(mskAt(t, 2026, 12, 14, 0, 0), mskAt(t, 2026, 12, 20, 0, 0))
-	if len(events) != 1 || events[0].Title != "врач" || !events[0].StartAt.Equal(mskAt(t, 2026, 12, 15, 10, 0)) || events[0].AllDay {
-		t.Fatalf("events = %+v", events)
-	}
-
-	// All-day event.
-	e.say(t, btnAdd)
-	e.say(t, btnAddEvent)
-	e.say(t, "20.12 весь день отпуск")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "✅ Событие добавлено: отпуск") || !strings.Contains(msg, "Когда: 20.12.2026 (весь день)") {
-		t.Fatalf("all-day confirmation = %q", msg)
-	}
-	allDay, err := e.st.GetEvent(2)
-	if err != nil || !allDay.AllDay || !allDay.StartAt.Equal(mskAt(t, 2026, 12, 20, 0, 0)) {
-		t.Fatalf("all-day event = %+v, %v", allDay, err)
-	}
-
-	// Repeating event.
-	e.say(t, btnAdd)
-	e.say(t, btnAddEvent)
-	e.say(t, "еженедельно в пятницу 18:00 планёрка")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "✅ Событие добавлено: планёрка") || !strings.Contains(msg, "Повтор: еженедельно") || !strings.Contains(msg, "18.12.2026 18:00") {
-		t.Fatalf("repeat event confirmation = %q", msg)
-	}
-	rep, err := e.st.GetEvent(3)
-	if err != nil || rep.Repeat != "weekly" || !rep.StartAt.Equal(mskAt(t, 2026, 12, 18, 18, 0)) {
-		t.Fatalf("repeat event = %+v, %v", rep, err)
-	}
-
-	// Event errors keep the dialog open.
-	e.say(t, btnAdd)
-	e.say(t, btnAddEvent)
-	for _, tc := range []struct {
-		text string
-		want string
-	}{
-		{"отпуск", "Укажите дату или время события"},
-		{"13.12.2026 10:00 прошлое", "Время уже прошло"},
-		{"13.12.2026 прошлое", "Дата уже прошла"},
-	} {
-		e.say(t, tc.text)
-		if got := e.lastText(t); !strings.Contains(got, tc.want) {
-			t.Fatalf("event error for %q = %q, want %q", tc.text, got, tc.want)
-		}
-		if st := e.bot.getAddState(555); st == nil || st.Kind != kindEvent || st.Step != addStepInput {
-			t.Fatalf("state after event error = %+v", st)
-		}
-	}
-	e.say(t, btnCancel)
-
-	// Reminder relative time.
 	e.say(t, btnAdd)
 	e.say(t, btnAddRemind)
-	if got := e.lastText(t); !strings.Contains(got, "Введите напоминание") {
+	if got := e.lastText(t); !strings.Contains(got, "Опишите напоминание") {
 		t.Fatalf("reminder prompt = %q", got)
 	}
 	e.say(t, "через 2 часа выключить духовку")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "⏰ Напоминание добавлено: выключить духовку") || !strings.Contains(msg, "Когда: 14.12.2026 12:00") {
-		t.Fatalf("reminder confirmation = %q", msg)
+	preview := e.lastSent(t)
+	if preview.ParseMode != "HTML" {
+		t.Fatalf("reminder preview parse mode = %q", preview.ParseMode)
+	}
+	for _, want := range []string{"⏰ <b>Новое напоминание</b>", "📝 Текст: <b>выключить духовку</b>", "📅 Когда: 14 декабря 2026, 12:00"} {
+		if !strings.Contains(preview.Text, want) {
+			t.Fatalf("reminder preview missing %q:\n%s", want, preview.Text)
+		}
+	}
+	for _, want := range []string{"rwiz:save", "rwiz:cancel", "rwiz:field:text", "rwiz:field:date", "rwiz:field:time", "rwiz:quick:10", "rwiz:quick:30", "rwiz:quick:60"} {
+		assertHasCallback(t, e.lastSentCallbacks(t), want)
+	}
+	if e.bot.getReminderWizard(555) == nil || e.bot.getAddState(555) != nil {
+		t.Fatalf("wizard/add state after preview: wizard=%+v add=%+v", e.bot.getReminderWizard(555), e.bot.getAddState(555))
+	}
+	if due, _ := e.st.DueReminders(mskAt(t, 2026, 12, 14, 12, 0)); len(due) != 0 {
+		t.Fatalf("reminder created before confirmation: %+v", due)
+	}
+	e.press(t, preview.MessageID, "rwiz:save")
+	if e.lastAnswer(t) != "Напоминание создано" {
+		t.Fatalf("save answer = %q", e.lastAnswer(t))
+	}
+	if e.bot.getReminderWizard(555) != nil {
+		t.Fatal("reminder wizard not cleared")
+	}
+	confirm := e.lastSent(t)
+	if confirm.ParseMode != "HTML" || !strings.Contains(confirm.Text, "✅ Напоминание создано") || !strings.Contains(confirm.Text, "⏰ <b>выключить духовку</b>") || !strings.Contains(confirm.Text, "📅 Когда: 14 декабря 2026, 12:00") {
+		t.Fatalf("reminder confirmation = %+v", confirm)
+	}
+	if !strings.Contains(string(confirm.Markup), btnToday) {
+		t.Fatalf("main menu not restored: %s", confirm.Markup)
 	}
 	due, err := e.st.DueReminders(mskAt(t, 2026, 12, 14, 12, 0))
 	if err != nil || len(due) != 1 || due[0].Text != "выключить духовку" || !due[0].FireAt.Equal(mskAt(t, 2026, 12, 14, 12, 0)) {
 		t.Fatalf("stored reminder = %+v, %v", due, err)
 	}
 
-	// Reminder needs a time of day.
+	// Reminder phrase errors keep the add dialog open for retry.
 	e.say(t, btnAdd)
 	e.say(t, btnAddRemind)
 	for _, tc := range []struct {
 		text string
 		want string
 	}{
-		{"позвонить", "Укажите время напоминания"},
-		{"завтра позвонить", "Укажите время напоминания"},
 		{"13.12.2026 10:00 прошлое", "Время уже прошло"},
+		{"завтра позвонить", "Укажите время напоминания"},
 	} {
 		e.say(t, tc.text)
 		if got := e.lastText(t); !strings.Contains(got, tc.want) {
@@ -431,11 +422,12 @@ func TestAddDialogEventAndReminderFlows(t *testing.T) {
 		}
 	}
 	e.say(t, "завтра 9:00 позвонить")
-	msg = e.lastText(t)
-	if !strings.Contains(msg, "⏰ Напоминание добавлено: позвонить") || !strings.Contains(msg, "Когда: 15.12.2026 09:00") {
-		t.Fatalf("reminder tomorrow confirmation = %q", msg)
+	preview = e.lastSent(t)
+	if !strings.Contains(preview.Text, "📅 Когда: 15 декабря 2026, 09:00") {
+		t.Fatalf("reminder tomorrow preview = %q", preview.Text)
 	}
-	if e.bot.getAddState(555) != nil {
+	e.press(t, preview.MessageID, "rwiz:save")
+	if e.bot.getAddState(555) != nil || e.bot.getReminderWizard(555) != nil {
 		t.Fatal("state not cleared after reminder")
 	}
 }

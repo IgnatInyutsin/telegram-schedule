@@ -13,15 +13,29 @@ import (
 )
 
 type answerFunc func(string) error
-type editTextFunc func(string, any) error
+type editTextFunc func(text string, markup any, parseMode string) error
 
 func safeOrigin(origin string) string {
-	switch origin {
-	case "today", "week":
+	if origin == "today" {
 		return origin
 	}
 	if page, ok := todoPageFromOrigin(origin); ok {
 		return originForTodoPage(page)
+	}
+	if page, ok := weekPageFromOrigin(origin); ok {
+		return originForWeekPage(page)
+	}
+	if strings.HasPrefix(origin, "week_p") {
+		return "week"
+	}
+	if view, page, ok := eventOriginParse(origin); ok {
+		return eventOriginFor(view, page)
+	}
+	if strings.HasPrefix(origin, "all_events_p") {
+		return "all_events"
+	}
+	if strings.HasPrefix(origin, "events_p") {
+		return "events"
 	}
 	return "todo"
 }
@@ -135,29 +149,7 @@ func (b *Bot) taskCard(ctx context.Context, t *store.Task, origin string, now ti
 func (b *Bot) eventCard(ctx context.Context, e *store.Event, origin string) (string, *telegram.InlineKeyboardMarkup) {
 	origin = safeOrigin(origin)
 	label := b.ownerLabel(ctx, e.Owner, e.OwnerLabel)
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "🗓 Событие #%d\n%s\n", e.ID, e.Title)
-	fmt.Fprintf(&sb, "Когда: %s\n", eventWhen(e, b.loc))
-	notes := e.Notes
-	if notes == "" {
-		notes = "—"
-	}
-	fmt.Fprintf(&sb, "Заметка: %s\n", notes)
-	if e.RemindBeforeMinutes != nil {
-		fmt.Fprintf(&sb, "Напоминание: за %s\n", durationMinutesLabel(*e.RemindBeforeMinutes))
-	} else {
-		sb.WriteString("Напоминание: нет\n")
-	}
-	if e.Repeat != "" {
-		fmt.Fprintf(&sb, "Повтор: %s\n", repeatLabel(e.Repeat))
-	} else {
-		sb.WriteString("Повтор: нет\n")
-	}
-	fmt.Fprintf(&sb, "Статус: %s", eventStatusLabel(e.Status))
-	if line := creatorLine(label); line != "" {
-		sb.WriteString("\n")
-		sb.WriteString(line)
-	}
+	text := eventCardHTML(e, label, b.loc)
 	rows := [][]telegram.InlineKeyboardButton{}
 	if e.Status == store.EventScheduled {
 		rows = append(rows,
@@ -177,7 +169,7 @@ func (b *Bot) eventCard(ctx context.Context, e *store.Event, origin string) (str
 		)
 	}
 	rows = append(rows, []telegram.InlineKeyboardButton{btn("◀️ Назад", "nav:"+origin)})
-	return sb.String(), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+	return text, &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func durationMinutesLabel(mins int) string {
@@ -196,15 +188,7 @@ func durationMinutesLabel(mins int) string {
 func (b *Bot) reminderCard(ctx context.Context, r *store.Reminder, origin string) (string, *telegram.InlineKeyboardMarkup) {
 	origin = safeOrigin(origin)
 	label := b.ownerLabel(ctx, r.Owner, r.OwnerLabel)
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "⏰ Напоминание #%d\n%s\n", r.ID, r.Text)
-	fmt.Fprintf(&sb, "Когда: %s\n", formatDateTime(r.FireAt, b.loc))
-	fmt.Fprintf(&sb, "Тип: %s\n", reminderKindLabel(r.Kind))
-	fmt.Fprintf(&sb, "Статус: %s", reminderStatusLabel(r.Status))
-	if line := creatorLine(label); line != "" {
-		sb.WriteString("\n")
-		sb.WriteString(line)
-	}
+	text := reminderCardHTML(r, label, b.reminderLinkedTitle(r), b.loc)
 
 	rows := [][]telegram.InlineKeyboardButton{}
 	if r.Kind == store.KindTask && r.TaskID != nil {
@@ -228,7 +212,7 @@ func (b *Bot) reminderCard(ctx context.Context, r *store.Reminder, origin string
 		rows = append(rows, []telegram.InlineKeyboardButton{btn("🗑 Удалить", fmt.Sprintf("del:r:%d:%s", r.ID, origin))})
 	}
 	rows = append(rows, []telegram.InlineKeyboardButton{btn("◀️ Назад", "nav:"+origin)})
-	return sb.String(), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+	return text, &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func backToCardMarkup(kind string, id int64, origin string) *telegram.InlineKeyboardMarkup {
@@ -267,7 +251,14 @@ func (b *Bot) refreshListEdit(ctx context.Context, editText editTextFunc, origin
 	if err != nil {
 		return err
 	}
-	editText(text, inlineOrRemove(markup))
+	parseMode := ""
+	if _, _, ok := eventOriginParse(origin); ok {
+		parseMode = "HTML"
+	}
+	if _, ok := weekPageFromOrigin(origin); ok {
+		parseMode = "HTML"
+	}
+	editText(text, inlineOrRemove(markup), parseMode)
 	return nil
 }
 
@@ -284,7 +275,7 @@ func (b *Bot) editEntityCard(ctx context.Context, editText editTextFunc, kind st
 			return false, err
 		}
 		text, markup := b.taskCard(ctx, t, origin, b.now())
-		editText(text, markup)
+		editText(text, markup, "")
 	case "e":
 		e, err := b.st.GetEvent(id)
 		if errors.Is(err, store.ErrNotFound) {
@@ -295,7 +286,7 @@ func (b *Bot) editEntityCard(ctx context.Context, editText editTextFunc, kind st
 			return false, err
 		}
 		text, markup := b.eventCard(ctx, e, origin)
-		editText(text, markup)
+		editText(text, markup, "HTML")
 	case "r":
 		r, err := b.st.GetReminder(id)
 		if errors.Is(err, store.ErrNotFound) {
@@ -306,7 +297,7 @@ func (b *Bot) editEntityCard(ctx context.Context, editText editTextFunc, kind st
 			return false, err
 		}
 		text, markup := b.reminderCard(ctx, r, origin)
-		editText(text, markup)
+		editText(text, markup, "HTML")
 	}
 	return true, nil
 }
@@ -500,9 +491,9 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 				}
 			}
 			if field == "repeat" {
-				editText("Выберите повтор для записи «"+title+"»:", repeatChoiceMarkup(kind, id, origin))
+				editText("Выберите повтор для записи «"+title+"»:", repeatChoiceMarkup(kind, id, origin), "")
 			} else {
-				editText("Выберите, за сколько напоминать о событии «"+title+"»:", eventRemindChoiceMarkup(id, origin))
+				editText("Выберите, за сколько напоминать о событии «"+title+"»:", eventRemindChoiceMarkup(id, origin), "")
 			}
 			return true, answer("")
 		}
@@ -512,7 +503,7 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 		markup := &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
 			{btn("✖️ Отмена", fmt.Sprintf("card:%s:%d:%s", kind, id, origin))},
 		}}
-		editText(prompt, markup)
+		editText(prompt, markup, "")
 		return true, answer("")
 
 	case "set":
@@ -576,7 +567,7 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 				btn("Отмена", fmt.Sprintf("card:%s:%d:%s", kind, id, origin)),
 			},
 		}}
-		editText("🗑 "+title, markup)
+		editText("🗑 "+title, markup, "")
 		return true, answer("")
 
 	case "delok":
@@ -677,7 +668,7 @@ func (b *Bot) handleSetCallback(ctx context.Context, editText editTextFunc, answ
 	now := b.now()
 	fail := func(err error) error {
 		answer("Ошибка: " + err.Error())
-		editText("Не получилось: "+err.Error(), backToCardMarkup(kind, id, origin))
+		editText("Не получилось: "+err.Error(), backToCardMarkup(kind, id, origin), "")
 		return nil
 	}
 	switch {

@@ -226,6 +226,122 @@ func TestParseRepeatAndTitle(t *testing.T) {
 	}
 }
 
+func TestParseEventRangesAndDuration(t *testing.T) {
+	loc := testLoc(t)
+	now := at(t, 2026, 12, 14, 10, 0) // Monday
+	deref := func(p *time.Time) time.Time {
+		if p == nil {
+			t.Fatalf("expected time, got nil")
+		}
+		return *p
+	}
+	{
+		r, err := Parse("завтра 10:00–11:30 врач", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "врач" || r.DateOnly || !deref(r.At).Equal(at(t, 2026, 12, 15, 10, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 15, 11, 30)) {
+			t.Fatalf("dash range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("завтра с 10:00 до 11:30 врач", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "врач" || !deref(r.At).Equal(at(t, 2026, 12, 15, 10, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 15, 11, 30)) {
+			t.Fatalf("s-do range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("20.12 18:00 до 20:00 созвон", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "созвон" || !deref(r.At).Equal(at(t, 2026, 12, 20, 18, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 20, 20, 0)) {
+			t.Fatalf("date time range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("завтра в 10:00 на 1 час врач", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "врач" || !deref(r.At).Equal(at(t, 2026, 12, 15, 10, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 15, 11, 0)) {
+			t.Fatalf("duration hours = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("через 2 часа на 30 минут позвонить", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "позвонить" || !deref(r.At).Equal(at(t, 2026, 12, 14, 12, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 14, 12, 30)) {
+			t.Fatalf("relative duration = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("с 20.12 по 25.12 отпуск", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "отпуск" || !r.AllDay || !r.DateOnly || !deref(r.At).Equal(at(t, 2026, 12, 20, 0, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 26, 0, 0)) {
+			t.Fatalf("all-day range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("20.12–25.12 отпуск", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "отпуск" || !r.AllDay || !deref(r.At).Equal(at(t, 2026, 12, 20, 0, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 26, 0, 0)) {
+			t.Fatalf("dot all-day range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("завтра весь день на 2 дня конференция", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "конференция" || !r.AllDay || !deref(r.At).Equal(at(t, 2026, 12, 15, 0, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 17, 0, 0)) {
+			t.Fatalf("all-day duration = %+v", r)
+		}
+	}
+	{
+		// Range across the New Year without explicit years.
+		r, err := Parse("28.12–3.01 каникулы", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !deref(r.At).Equal(at(t, 2026, 12, 28, 0, 0)) || !deref(r.EndAt).Equal(at(t, 2027, 1, 4, 0, 0)) {
+			t.Fatalf("new year range = %+v", r)
+		}
+	}
+	{
+		r, err := Parse("11:00–12:00 планёрка", now, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Title != "планёрка" || !deref(r.At).Equal(at(t, 2026, 12, 14, 11, 0)) || !deref(r.EndAt).Equal(at(t, 2026, 12, 14, 12, 0)) {
+			t.Fatalf("time-only range = %+v", r)
+		}
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"завтра 11:00–10:00 врач", "позже начала"},
+		{"завтра с 10:00 до 10:00 врач", "позже начала"},
+		{"с 25.12 по 20.12 отпуск", "раньше"},
+		{"завтра весь день на 2 часа конференция", "укажите время"},
+		{"завтра на 0 минут врач", "больше нуля"},
+	} {
+		if _, err := Parse(tc.in, now, loc); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("Parse(%q) err = %v, want containing %q", tc.in, err, tc.want)
+		}
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	loc := testLoc(t)
 	now := at(t, 2026, 12, 14, 10, 0)

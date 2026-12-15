@@ -60,6 +60,11 @@ func (s *Store) agendaRange(from, to time.Time) (*Agenda, error) {
 }
 
 func (s *Store) openTasksDueBetween(from, to time.Time) ([]*Task, error) {
+	return s.OpenTasksDueBetween(from, to)
+}
+
+// OpenTasksDueBetween returns open tasks whose deadline is in [from, to).
+func (s *Store) OpenTasksDueBetween(from, to time.Time) ([]*Task, error) {
 	rows, err := s.db.Query(`SELECT `+taskColumns+` FROM tasks
 		WHERE status = ? AND due_at IS NOT NULL AND due_at >= ? AND due_at < ?
 		ORDER BY due_at ASC, priority DESC, id ASC`, TaskOpen, fmtTime(from), fmtTime(to))
@@ -80,6 +85,47 @@ func (s *Store) OverdueOpenTasks(before time.Time) ([]*Task, error) {
 	}
 	defer rows.Close()
 	return collectTasks(rows)
+}
+
+// ListPendingRemindersBetween returns all pending reminders (standalone, task
+// and event) whose fire time is in [from, to), ordered by fire time.
+func (s *Store) ListPendingRemindersBetween(from, to time.Time) ([]*Reminder, error) {
+	rows, err := s.db.Query(`SELECT `+reminderColumns+` FROM reminders
+		WHERE status = ? AND fire_at >= ? AND fire_at < ?
+		ORDER BY fire_at ASC, id ASC`, ReminderPending, fmtTime(from), fmtTime(to))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Reminder{}
+	for rows.Next() {
+		r, err := scanReminder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PendingRemindersBefore returns all pending reminders due before before.
+func (s *Store) PendingRemindersBefore(before time.Time) ([]*Reminder, error) {
+	rows, err := s.db.Query(`SELECT `+reminderColumns+` FROM reminders
+		WHERE status = ? AND fire_at < ?
+		ORDER BY fire_at ASC, id ASC`, ReminderPending, fmtTime(before))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Reminder{}
+	for rows.Next() {
+		r, err := scanReminder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) pendingStandaloneRemindersBetween(from, to time.Time) ([]*Reminder, error) {

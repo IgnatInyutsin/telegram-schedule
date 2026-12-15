@@ -90,9 +90,19 @@ func isClearWord(text string) bool {
 }
 
 func (b *Bot) editTextMessage(ctx context.Context, chatID, messageID int64, text string, markup any) error {
+	return b.editTextMessageMode(ctx, chatID, messageID, text, markup, "")
+}
+
+func (b *Bot) editTextMessageMode(ctx context.Context, chatID, messageID int64, text string, markup any, parseMode string) error {
 	eCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := b.api.EditMessageText(eCtx, chatID, messageID, text, markup); err != nil {
+	var err error
+	if parseMode == "HTML" {
+		err = b.api.EditMessageTextHTML(eCtx, chatID, messageID, text, markup)
+	} else {
+		err = b.api.EditMessageText(eCtx, chatID, messageID, text, markup)
+	}
+	if err != nil {
 		b.opts.Logger.Warn("editMessageText failed", "error", err)
 	}
 	return nil
@@ -120,8 +130,8 @@ func (b *Bot) handleEditInput(ctx context.Context, chatID int64, text string) (b
 }
 
 func (b *Bot) restoreCardAfterEdit(ctx context.Context, chatID int64, st *editState) error {
-	editText := func(text string, markup any) error {
-		return b.editTextMessage(ctx, chatID, st.MessageID, text, markup)
+	editText := func(text string, markup any, parseMode string) error {
+		return b.editTextMessageMode(ctx, chatID, st.MessageID, text, markup, parseMode)
 	}
 	answer := func(string) error { return nil }
 	_, err := b.editEntityCard(ctx, editText, st.Kind, st.ID, st.Origin, answer)

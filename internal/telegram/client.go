@@ -201,15 +201,17 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 type sendMessageParams struct {
 	ChatID                int64  `json:"chat_id"`
 	Text                  string `json:"text"`
+	ParseMode             string `json:"parse_mode,omitempty"`
 	DisableWebPagePreview bool   `json:"disable_web_page_preview,omitempty"`
 	ReplyMarkup           any    `json:"reply_markup,omitempty"`
 }
 
-func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, markup any) (*Message, error) {
+func (c *Client) sendMessage(ctx context.Context, chatID int64, text, parseMode string, markup any) (*Message, error) {
 	var msg Message
 	params := sendMessageParams{
 		ChatID:                chatID,
 		Text:                  text,
+		ParseMode:             parseMode,
 		DisableWebPagePreview: true,
 		ReplyMarkup:           markup,
 	}
@@ -217,6 +219,15 @@ func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, mar
 		return nil, err
 	}
 	return &msg, nil
+}
+
+func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, markup any) (*Message, error) {
+	return c.sendMessage(ctx, chatID, text, "", markup)
+}
+
+// SendMessageHTML sends a message with Telegram HTML parse mode.
+func (c *Client) SendMessageHTML(ctx context.Context, chatID int64, text string, markup any) (*Message, error) {
+	return c.sendMessage(ctx, chatID, text, "HTML", markup)
 }
 
 type editMarkupParams struct {
@@ -233,16 +244,17 @@ type editTextParams struct {
 	ChatID                int64  `json:"chat_id"`
 	MessageID             int64  `json:"message_id"`
 	Text                  string `json:"text"`
+	ParseMode             string `json:"parse_mode,omitempty"`
 	DisableWebPagePreview bool   `json:"disable_web_page_preview,omitempty"`
 	ReplyMarkup           any    `json:"reply_markup,omitempty"`
 }
 
-// EditMessageText replaces the text (and optionally the inline keyboard) of a message.
-func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, text string, markup any) error {
+func (c *Client) editMessageText(ctx context.Context, chatID, messageID int64, text, parseMode string, markup any) error {
 	params := editTextParams{
 		ChatID:                chatID,
 		MessageID:             messageID,
 		Text:                  text,
+		ParseMode:             parseMode,
 		DisableWebPagePreview: true,
 		ReplyMarkup:           markup,
 	}
@@ -255,6 +267,16 @@ func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, t
 		return nil
 	}
 	return err
+}
+
+// EditMessageText replaces the text (and optionally the inline keyboard) of a message.
+func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, text string, markup any) error {
+	return c.editMessageText(ctx, chatID, messageID, text, "", markup)
+}
+
+// EditMessageTextHTML replaces a message using Telegram HTML parse mode.
+func (c *Client) EditMessageTextHTML(ctx context.Context, chatID, messageID int64, text string, markup any) error {
+	return c.editMessageText(ctx, chatID, messageID, text, "HTML", markup)
 }
 
 type answerCallbackParams struct {

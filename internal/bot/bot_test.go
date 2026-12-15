@@ -229,10 +229,12 @@ func TestRenderReminderKinds(t *testing.T) {
 	// Task with deadline.
 	due := mskAt(t, 2026, 12, 15, 18, 0)
 	task := &store.Task{ID: 5, Title: "Сдать отчёт", Notes: "важно", DueAt: &due}
-	rem := &store.Reminder{ID: 9, Kind: store.KindTask, Text: "старый снапшот"}
+	rem := &store.Reminder{ID: 9, Kind: store.KindTask, Text: "старый снапшот", FireAt: mskAt(t, 2026, 12, 15, 17, 0)}
 	text, markup := RenderReminder(rem, task, nil, loc)
-	if !strings.Contains(text, "⏰ Напоминание: Сдать отчёт") || !strings.Contains(text, "Срок: 15.12.2026 18:00") || !strings.Contains(text, "важно") {
-		t.Fatalf("task text = %q", text)
+	for _, want := range []string{"⏰ <b>Напоминание</b>", "📝 <b>Сдать отчёт</b>", "📅 Срок: 15.12.2026 18:00", "🕒 Напоминание: 15 декабря 2026, 17:00", "📝 важно"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("task text missing %q: %q", want, text)
+		}
 	}
 	cbs := callbacksOf(t, mustMarshal(t, markup))
 	for _, want := range []string{"done:5", "dismiss:9", "snooze:9:10", "snooze:9:60", "snooze:9:tomorrow"} {
@@ -244,8 +246,8 @@ func TestRenderReminderKinds(t *testing.T) {
 	// Date-only deadline.
 	dueDate := mskAt(t, 2026, 12, 15, 23, 59)
 	taskDate := &store.Task{ID: 6, Title: "Отчёт", DueAt: &dueDate, DueDateOnly: true}
-	text, _ = RenderReminder(&store.Reminder{ID: 10, Kind: store.KindTask}, taskDate, nil, loc)
-	if !strings.Contains(text, "Срок: 15.12.2026") || strings.Contains(text, "23:59") {
+	text, _ = RenderReminder(&store.Reminder{ID: 10, Kind: store.KindTask, FireAt: mskAt(t, 2026, 12, 15, 17, 0)}, taskDate, nil, loc)
+	if !strings.Contains(text, "📅 Срок: 15.12.2026") || strings.Contains(text, "23:59") {
 		t.Fatalf("date-only text = %q", text)
 	}
 
@@ -253,9 +255,11 @@ func TestRenderReminderKinds(t *testing.T) {
 	start := mskAt(t, 2026, 12, 15, 10, 0)
 	end := mskAt(t, 2026, 12, 15, 11, 0)
 	ev := &store.Event{ID: 3, Title: "Врач", StartAt: start, EndAt: &end}
-	text, markup = RenderReminder(&store.Reminder{ID: 11, Kind: store.KindEvent}, nil, ev, loc)
-	if !strings.Contains(text, "🔔 Событие: Врач") || !strings.Contains(text, "Когда: 15.12.2026 10:00–11:00") {
-		t.Fatalf("event text = %q", text)
+	text, markup = RenderReminder(&store.Reminder{ID: 11, Kind: store.KindEvent, FireAt: mskAt(t, 2026, 12, 15, 9, 45)}, nil, ev, loc)
+	for _, want := range []string{"🔔 <b>Событие: Врач</b>", "📅 Когда: 15 декабря 2026, 10:00–11:00", "🕒 Напоминание: 15 декабря 2026, 09:45"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("event text missing %q: %q", want, text)
+		}
 	}
 	cbs = callbacksOf(t, mustMarshal(t, markup))
 	for _, want := range []string{"dismiss:11", "snooze:11:10", "snooze:11:60", "snooze:11:tomorrow"} {
@@ -268,14 +272,14 @@ func TestRenderReminderKinds(t *testing.T) {
 	dayStart := mskAt(t, 2026, 12, 20, 0, 0)
 	dayEnd := mskAt(t, 2026, 12, 22, 0, 0)
 	evAllDay := &store.Event{ID: 4, Title: "Отпуск", StartAt: dayStart, EndAt: &dayEnd, AllDay: true}
-	text, _ = RenderReminder(&store.Reminder{ID: 12, Kind: store.KindEvent}, nil, evAllDay, loc)
-	if !strings.Contains(text, "Когда: 20.12.2026–21.12.2026 (весь день)") {
+	text, _ = RenderReminder(&store.Reminder{ID: 12, Kind: store.KindEvent, FireAt: mskAt(t, 2026, 12, 19, 19, 0)}, nil, evAllDay, loc)
+	if !strings.Contains(text, "📅 Когда: 20–21 декабря 2026 · весь день") {
 		t.Fatalf("all-day text = %q", text)
 	}
 
 	// Standalone uses reminder text.
-	text, markup = RenderReminder(&store.Reminder{ID: 13, Kind: store.KindStandalone, Text: "выключить духовку"}, nil, nil, loc)
-	if text != "⏰ выключить духовку" {
+	text, markup = RenderReminder(&store.Reminder{ID: 13, Kind: store.KindStandalone, Text: "выключить духовку", FireAt: mskAt(t, 2026, 12, 14, 10, 0)}, nil, nil, loc)
+	if text != "⏰ <b>Напоминание</b>\n📝 <b>выключить духовку</b>" {
 		t.Fatalf("standalone text = %q", text)
 	}
 	cbs = callbacksOf(t, mustMarshal(t, markup))

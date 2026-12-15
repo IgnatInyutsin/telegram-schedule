@@ -12,20 +12,23 @@ import (
 const (
 	btnToday     = "📅 Сегодня"
 	btnUpcoming  = "🗓 Ближайшие"
+	btnEvents    = "📆 События"
+	btnAllEvents = "📋 Все события"
 	btnTodo      = "✅ Todo"
 	btnAdd       = "➕ Добавить"
 	btnCancel    = "✖️ Отмена"
 	btnAddTask   = "📝 Задача"
 	btnAddEvent  = "🗓 Событие"
 	btnAddRemind = "⏰ Напоминание"
-	welcomeText  = "Привет! Я ваш планировщик.\n\nКнопки внизу: расписание на сегодня и ближайшие 7 дней, список дел и добавление новой записи. Сюда же будут приходить напоминания."
-	helpText     = "Кнопки внизу: «📅 Сегодня», «🗓 Ближайшие», «✅ Todo», «➕ Добавить».\n\nАгенты в OpenCode могут добавлять напоминания, задачи и события через MCP-инструменты сервера telegram-schedule. В карточках и списках видно, каким агентом создана запись."
+	welcomeText  = "Привет! Я ваш планировщик.\n\nКнопки внизу: расписание на сегодня и ближайшие 7 дней, события, список дел и добавление новой записи. Сюда же будут приходить напоминания."
+	helpText     = "Кнопки внизу: «📅 Сегодня», «🗓 Ближайшие», «📆 События», «📋 Все события», «✅ Todo», «➕ Добавить».\n\nАгенты в OpenCode могут добавлять напоминания, задачи и события через MCP-инструменты сервера telegram-schedule. В карточках и списках видно, каким агентом создана запись."
 )
 
 func mainMenu() *telegram.ReplyKeyboardMarkup {
 	return &telegram.ReplyKeyboardMarkup{
 		Keyboard: [][]telegram.KeyboardButton{
 			{{Text: btnToday}, {Text: btnUpcoming}},
+			{{Text: btnEvents}, {Text: btnAllEvents}},
 			{{Text: btnTodo}, {Text: btnAdd}},
 		},
 		ResizeKeyboard: true,
@@ -61,28 +64,6 @@ func formatDateTime(t time.Time, loc *time.Location) string {
 
 func formatDate(t time.Time, loc *time.Location) string {
 	return t.In(loc).Format("02.01.2006")
-}
-
-func eventWhen(e *store.Event, loc *time.Location) string {
-	if e.AllDay {
-		s := formatDate(e.StartAt, loc) + " (весь день)"
-		if e.EndAt != nil {
-			endDate := e.EndAt.In(loc).AddDate(0, 0, -1)
-			if formatDate(endDate, loc) != formatDate(e.StartAt, loc) {
-				s = formatDate(e.StartAt, loc) + "–" + formatDate(endDate, loc) + " (весь день)"
-			}
-		}
-		return s
-	}
-	s := formatDateTime(e.StartAt, loc)
-	if e.EndAt != nil {
-		if formatDate(e.StartAt, loc) == formatDate(*e.EndAt, loc) {
-			s += "–" + e.EndAt.In(loc).Format("15:04")
-		} else {
-			s += "–" + formatDateTime(*e.EndAt, loc)
-		}
-	}
-	return s
 }
 
 func taskDeadline(t *store.Task, loc *time.Location) string {
@@ -153,15 +134,19 @@ func RenderReminderWithCreator(rem *store.Reminder, task *store.Task, event *sto
 			title = task.Title
 		}
 		var b strings.Builder
-		b.WriteString("⏰ Напоминание: ")
-		b.WriteString(title)
+		b.WriteString("⏰ <b>Напоминание</b>\n")
+		b.WriteString("📝 <b>")
+		b.WriteString(escHTML(title))
+		b.WriteString("</b>")
 		if task != nil && task.DueAt != nil {
-			b.WriteString("\nСрок: ")
-			b.WriteString(taskDeadline(task, loc))
+			b.WriteString("\n📅 Срок: ")
+			b.WriteString(escHTML(taskDeadline(task, loc)))
 		}
+		b.WriteString("\n🕒 Напоминание: ")
+		b.WriteString(escHTML(prettyDateTime(rem.FireAt, loc, true)))
 		if task != nil && task.Notes != "" {
-			b.WriteString("\n")
-			b.WriteString(truncate(task.Notes, 300))
+			b.WriteString("\n📝 ")
+			b.WriteString(escHTML(truncate(task.Notes, 300)))
 		}
 		text = b.String()
 		markup = &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
@@ -177,30 +162,33 @@ func RenderReminderWithCreator(rem *store.Reminder, task *store.Task, event *sto
 			title = event.Title
 		}
 		var b strings.Builder
-		b.WriteString("🔔 Событие: ")
-		b.WriteString(title)
+		b.WriteString("🔔 <b>Событие: ")
+		b.WriteString(escHTML(title))
+		b.WriteString("</b>")
 		if event != nil {
-			b.WriteString("\nКогда: ")
-			b.WriteString(eventWhen(event, loc))
+			b.WriteString("\n📅 Когда: ")
+			b.WriteString(escHTML(eventWhenPretty(event, loc, true)))
 			if event.Notes != "" {
-				b.WriteString("\n")
-				b.WriteString(truncate(event.Notes, 300))
+				b.WriteString("\n📝 ")
+				b.WriteString(escHTML(truncate(event.Notes, 300)))
 			}
 		}
+		b.WriteString("\n🕒 Напоминание: ")
+		b.WriteString(escHTML(prettyDateTime(rem.FireAt, loc, true)))
 		text = b.String()
 		markup = &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
 			{dismissBtn},
 			snoozeRow,
 		}}
 	default:
-		text = "⏰ " + truncate(rem.Text, 1000)
+		text = "⏰ <b>Напоминание</b>\n📝 <b>" + escHTML(truncate(rem.Text, 1000)) + "</b>"
 		markup = &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
 			{dismissBtn},
 			snoozeRow,
 		}}
 	}
 	if line := creatorLine(creator); line != "" {
-		text += "\n" + line
+		text += "\n" + escHTML(line)
 	}
 	return text, markup
 }

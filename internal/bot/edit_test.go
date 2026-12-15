@@ -197,17 +197,17 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 		t.Fatalf("event title prompt = %q", e.lastEdited(t).Text)
 	}
 	e.say(t, "Терапевт")
-	if !strings.Contains(e.lastEdited(t).Text, "🗓 Событие #1\nТерапевт") {
+	if !strings.Contains(e.lastEdited(t).Text, "🗓 <b>Терапевт</b>") {
 		t.Fatalf("event after title = %q", e.lastEdited(t).Text)
 	}
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:notes:week", ev.ID))
 	e.say(t, "взять полис")
-	if !strings.Contains(e.lastEdited(t).Text, "Заметка: взять полис") {
+	if !strings.Contains(e.lastEdited(t).Text, "📝 Заметка: взять полис") {
 		t.Fatalf("event after notes = %q", e.lastEdited(t).Text)
 	}
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:notes:week", ev.ID))
 	e.say(t, "убрать")
-	if !strings.Contains(e.lastEdited(t).Text, "Заметка: —") {
+	if !strings.Contains(e.lastEdited(t).Text, "📝 Заметка: —") {
 		t.Fatalf("event notes not cleared = %q", e.lastEdited(t).Text)
 	}
 
@@ -217,18 +217,18 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 		t.Fatalf("start prompt = %q", e.lastEdited(t).Text)
 	}
 	e.say(t, "15.12 09:00")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 15.12.2026 09:00–11:00") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 15 декабря 2026, 09:00–11:00") {
 		t.Fatalf("event after start = %q", e.lastEdited(t).Text)
 	}
 	// End change, then clear end.
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:week", ev.ID))
 	e.say(t, "15.12 12:00")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 15.12.2026 09:00–12:00") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 15 декабря 2026, 09:00–12:00") {
 		t.Fatalf("event after end = %q", e.lastEdited(t).Text)
 	}
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:end:week", ev.ID))
 	e.say(t, "убрать")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 15.12.2026 09:00") || strings.Contains(e.lastEdited(t).Text, "09:00–") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 15 декабря 2026, 09:00") || strings.Contains(e.lastEdited(t).Text, "09:00–") {
 		t.Fatalf("event after clear end = %q", e.lastEdited(t).Text)
 	}
 	gotEv, _ := e.st.GetEvent(ev.ID)
@@ -239,7 +239,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	// Date-only start makes the event all-day; reminder shifts relative to midnight.
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:start:week", ev.ID))
 	e.say(t, "20.12")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 20.12.2026 (весь день)") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 20 декабря 2026 · весь день") {
 		t.Fatalf("all-day event = %q", e.lastEdited(t).Text)
 	}
 	gotEv, _ = e.st.GetEvent(ev.ID)
@@ -254,7 +254,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	// Timed start switches all_day back off.
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:start:week", ev.ID))
 	e.say(t, "21.12 10:00")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 21.12.2026 10:00") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 21 декабря 2026, 10:00") {
 		t.Fatalf("timed event again = %q", e.lastEdited(t).Text)
 	}
 	gotEv, _ = e.st.GetEvent(ev.ID)
@@ -289,7 +289,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 		t.Fatal("edit state lost after end error")
 	}
 	e.say(t, "21.12 12:00")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 21.12.2026 10:00–12:00") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 21 декабря 2026, 10:00–12:00") {
 		t.Fatalf("event after end retry = %q", e.lastEdited(t).Text)
 	}
 
@@ -314,7 +314,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 		t.Fatal("choice keyboard must not set text edit state")
 	}
 	e.press(t, msgID, fmt.Sprintf("set:e:%d:repeat:none:week", ev.ID))
-	if e.lastAnswer(t) != "Повтор изменён" || !strings.Contains(e.lastEdited(t).Text, "Повтор: нет") {
+	if e.lastAnswer(t) != "Повтор изменён" || !strings.Contains(e.lastEdited(t).Text, "🔁 Повтор: нет") {
 		t.Fatalf("repeat none: answer=%q card=%q", e.lastAnswer(t), e.lastEdited(t).Text)
 	}
 	gotEv, _ = e.st.GetEvent(ev.ID)
@@ -323,7 +323,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	}
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:repeat:week", ev.ID))
 	e.press(t, msgID, fmt.Sprintf("set:e:%d:repeat:weekly:week", ev.ID))
-	if !strings.Contains(e.lastEdited(t).Text, "Повтор: еженедельно") {
+	if !strings.Contains(e.lastEdited(t).Text, "🔁 Повтор: еженедельно") {
 		t.Fatalf("repeat weekly card = %q", e.lastEdited(t).Text)
 	}
 	gotEv, _ = e.st.GetEvent(ev.ID)
@@ -350,7 +350,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 		assertHasCallback(t, cbs, want)
 	}
 	e.press(t, msgID, fmt.Sprintf("set:e:%d:remind:none:week", ev.ID))
-	if e.lastAnswer(t) != "Напоминание изменено" || !strings.Contains(e.lastEdited(t).Text, "Напоминание: нет") {
+	if e.lastAnswer(t) != "Напоминание изменено" || !strings.Contains(e.lastEdited(t).Text, "🔔 Напоминание: нет") {
 		t.Fatalf("remind none: answer=%q card=%q", e.lastAnswer(t), e.lastEdited(t).Text)
 	}
 	if rem, _ := e.st.PendingEventReminder(ev.ID); rem != nil {
@@ -358,7 +358,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	}
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:remind:week", ev.ID))
 	e.press(t, msgID, fmt.Sprintf("set:e:%d:remind:60:week", ev.ID))
-	if !strings.Contains(e.lastEdited(t).Text, "Напоминание: за 1 ч") {
+	if !strings.Contains(e.lastEdited(t).Text, "🔔 Напоминание: за 1 ч") {
 		t.Fatalf("remind 60 card = %q", e.lastEdited(t).Text)
 	}
 	gotEv, _ = e.st.GetEvent(ev.ID)
@@ -373,7 +373,7 @@ func TestEditEventFieldsAndChoices(t *testing.T) {
 	// Choice cancel returns to the card.
 	e.press(t, msgID, fmt.Sprintf("ed:e:%d:remind:week", ev.ID))
 	e.press(t, msgID, fmt.Sprintf("card:e:%d:week", ev.ID))
-	if !strings.Contains(e.lastEdited(t).Text, "🗓 Событие #1") || e.bot.getEditState(555) != nil {
+	if !strings.Contains(e.lastEdited(t).Text, "🗓 <b>Терапевт</b>") || e.bot.getEditState(555) != nil {
 		t.Fatalf("choice cancel failed: %q", e.lastEdited(t).Text)
 	}
 }
@@ -391,7 +391,7 @@ func TestEditReminderFieldsAndAttachedRestrictions(t *testing.T) {
 		t.Fatalf("reminder text prompt = %q", e.lastEdited(t).Text)
 	}
 	e.say(t, "позвонить маме")
-	if !strings.Contains(e.lastEdited(t).Text, "позвонить маме") || !strings.Contains(e.lastEdited(t).Text, "⏰ Напоминание #1") {
+	if !strings.Contains(e.lastEdited(t).Text, "📝 <b>позвонить маме</b>") || !strings.Contains(e.lastEdited(t).Text, "⏰ <b>Напоминание #1</b>") || e.lastEdited(t).ParseMode != "HTML" {
 		t.Fatalf("reminder card after text = %q", e.lastEdited(t).Text)
 	}
 	got, _ := e.st.GetReminder(rem.ID)
@@ -405,7 +405,7 @@ func TestEditReminderFieldsAndAttachedRestrictions(t *testing.T) {
 		t.Fatalf("reminder time prompt = %q", e.lastEdited(t).Text)
 	}
 	e.say(t, "через 30 минут")
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 14.12.2026 10:30") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 14 декабря 2026, 10:30") {
 		t.Fatalf("reminder card after time = %q", e.lastEdited(t).Text)
 	}
 	got, _ = e.st.GetReminder(rem.ID)
@@ -438,7 +438,7 @@ func TestEditReminderFieldsAndAttachedRestrictions(t *testing.T) {
 	// Cancel via inline button.
 	e.press(t, msgID, fmt.Sprintf("ed:r:%d:time:today", rem.ID))
 	e.press(t, msgID, fmt.Sprintf("card:r:%d:today", rem.ID))
-	if e.bot.getEditState(555) != nil || !strings.Contains(e.lastEdited(t).Text, "⏰ Напоминание #1") {
+	if e.bot.getEditState(555) != nil || !strings.Contains(e.lastEdited(t).Text, "⏰ <b>Напоминание #1</b>") {
 		t.Fatalf("reminder inline cancel failed: %q", e.lastEdited(t).Text)
 	}
 
@@ -469,7 +469,7 @@ func TestEditReminderFieldsAndAttachedRestrictions(t *testing.T) {
 	if !gotRem.FireAt.Equal(mskAt(t, 2026, 12, 14, 10, 10)) {
 		t.Fatalf("attached reminder fire = %v", gotRem.FireAt)
 	}
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 14.12.2026 10:10") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 14 декабря 2026, 10:10") {
 		t.Fatalf("attached reminder card = %q", e.lastEdited(t).Text)
 	}
 }

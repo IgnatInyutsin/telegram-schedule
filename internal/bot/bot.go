@@ -45,6 +45,15 @@ type Bot struct {
 
 	editMu     sync.Mutex
 	editStates map[int64]*editState // keyed by chat id
+
+	wizardMu sync.Mutex
+	wizards  map[int64]*eventWizard // keyed by chat id
+
+	taskWizardMu sync.Mutex
+	taskWizards  map[int64]*taskWizard
+
+	remWizardMu sync.Mutex
+	remWizards  map[int64]*reminderWizard
 }
 
 func New(api *telegram.Client, st *store.Store, opts Options) *Bot {
@@ -58,13 +67,16 @@ func New(api *telegram.Client, st *store.Store, opts Options) *Bot {
 		opts.PollTimeout = 25 * time.Second
 	}
 	b := &Bot{
-		api:        api,
-		st:         st,
-		loc:        st.Location(),
-		opts:       opts,
-		chatID:     opts.ChatID,
-		addStates:  make(map[int64]*addState),
-		editStates: make(map[int64]*editState),
+		api:         api,
+		st:          st,
+		loc:         st.Location(),
+		opts:        opts,
+		chatID:      opts.ChatID,
+		addStates:   make(map[int64]*addState),
+		editStates:  make(map[int64]*editState),
+		wizards:     make(map[int64]*eventWizard),
+		taskWizards: make(map[int64]*taskWizard),
+		remWizards:  make(map[int64]*reminderWizard),
 	}
 	return b
 }
@@ -131,7 +143,7 @@ func (b *Bot) SendReminder(ctx context.Context, rem *store.Reminder, task *store
 	text, markup := RenderReminderWithCreator(rem, task, event, b.loc, creator)
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	_, err = b.api.SendMessage(sendCtx, chatID, text, markup)
+	_, err = b.api.SendMessageHTML(sendCtx, chatID, text, markup)
 	return err
 }
 
@@ -251,6 +263,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *telegram.Message) error {
 		}
 		b.clearAddState(chatID)
 		b.clearEditState(chatID)
+		b.clearWizard(chatID)
+		b.clearTaskWizard(chatID)
+		b.clearReminderWizard(chatID)
 		return b.sendText(ctx, chatID, welcomeText, mainMenu())
 	}
 
@@ -276,11 +291,30 @@ func (b *Bot) handleMessage(ctx context.Context, msg *telegram.Message) error {
 func (b *Bot) handleText(ctx context.Context, chatID int64, text string) error {
 	if text == "/help" {
 		b.clearEditState(chatID)
+		b.clearAddState(chatID)
+		b.clearWizard(chatID)
+		b.clearTaskWizard(chatID)
+		b.clearReminderWizard(chatID)
 		return b.sendText(ctx, chatID, helpText, mainMenu())
+	}
+	if b.hasWizard(chatID) {
+		if handled, err := b.handleWizardText(ctx, chatID, text); handled || err != nil {
+			return err
+		}
+	}
+	if b.hasTaskWizard(chatID) {
+		if handled, err := b.handleTaskWizardText(ctx, chatID, text); handled || err != nil {
+			return err
+		}
+	}
+	if b.hasReminderWizard(chatID) {
+		if handled, err := b.handleReminderWizardText(ctx, chatID, text); handled || err != nil {
+			return err
+		}
 	}
 	if b.hasEditState(chatID) {
 		switch text {
-		case btnToday, btnUpcoming, btnTodo, btnAdd, "/add":
+		case btnToday, btnUpcoming, btnEvents, btnAllEvents, btnTodo, btnAdd, "/add", "/today", "/upcoming", "/events", "/all_events", "/todo":
 			b.clearEditState(chatID)
 		default:
 			if handled, err := b.handleEditInput(ctx, chatID, text); handled || err != nil {
@@ -296,6 +330,10 @@ func (b *Bot) handleText(ctx context.Context, chatID int64, text string) error {
 		return b.showToday(ctx, chatID)
 	case btnUpcoming, "/upcoming":
 		return b.showUpcoming(ctx, chatID)
+	case btnEvents, "/events":
+		return b.showEvents(ctx, chatID)
+	case btnAllEvents, "/all_events":
+		return b.showAllEvents(ctx, chatID)
 	case btnTodo, "/todo":
 		return b.showTodo(ctx, chatID)
 	case btnAdd, "/add":
@@ -347,16 +385,31 @@ func (b *Bot) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) er
 		}
 		return nil
 	}
-	editText := func(text string, markup any) error {
+	editText := func(text string, markup any, parseMode string) error {
 		eCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := b.api.EditMessageText(eCtx, chatID, messageID, text, markup); err != nil {
+		var err error
+		if parseMode == "HTML" {
+			err = b.api.EditMessageTextHTML(eCtx, chatID, messageID, text, markup)
+		} else {
+			err = b.api.EditMessageText(eCtx, chatID, messageID, text, markup)
+		}
+		if err != nil {
 			b.opts.Logger.Warn("editMessageText failed", "error", err)
 		}
 		return nil
 	}
 
 	parts := strings.Split(cb.Data, ":")
+	if handled, err := b.handleWizardCallback(ctx, chatID, messageID, parts, answer, editText, removeKeyboard); handled {
+		return err
+	}
+	if handled, err := b.handleTaskWizardCallback(ctx, chatID, messageID, parts, answer, editText, removeKeyboard); handled {
+		return err
+	}
+	if handled, err := b.handleReminderWizardCallback(ctx, chatID, messageID, parts, answer, editText, removeKeyboard); handled {
+		return err
+	}
 	if handled, err := b.handleCardCallback(ctx, chatID, messageID, cb, parts, answer, editText, removeKeyboard); handled {
 		return err
 	}
@@ -400,7 +453,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) er
 			return err
 		}
 		_ = removeKeyboard()
-		return answer("Напомню позже: " + formatDateTime(until, b.loc))
+		return answer("Напомню позже: " + prettyDateTimeShort(until, b.loc))
 	case "dismiss":
 		if len(parts) != 2 {
 			return answer("Некорректная кнопка")
@@ -417,4 +470,15 @@ func (b *Bot) sendText(ctx context.Context, chatID int64, text string, markup an
 	defer cancel()
 	_, err := b.api.SendMessage(sCtx, chatID, text, markup)
 	return err
+}
+
+func (b *Bot) sendTextHTML(ctx context.Context, chatID int64, text string, markup any) error {
+	_, err := b.sendHTMLMessage(ctx, chatID, text, markup)
+	return err
+}
+
+func (b *Bot) sendHTMLMessage(ctx context.Context, chatID int64, text string, markup any) (*telegram.Message, error) {
+	sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return b.api.SendMessageHTML(sCtx, chatID, text, markup)
 }

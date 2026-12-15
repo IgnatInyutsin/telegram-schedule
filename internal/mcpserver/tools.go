@@ -32,10 +32,19 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "add_event",
 		Description: "Create a calendar event owned by the calling agent. 'start_at' is ISO 8601 with offset or local Moscow time; a date-only start_at " +
-			"(YYYY-MM-DD) creates an all-day event. 'end_at' is optional and exclusive. Start must not be in the past " +
-			"(today's all-day events are allowed). 'remind_before_minutes' schedules a Telegram reminder N minutes before start. " +
-			"'repeat' can be daily, weekly, monthly or yearly. Only the creating agent or the user in Telegram can change the event later.",
+			"(YYYY-MM-DD) creates an all-day event. Use either 'end_at' (optional, exclusive; date-only for multi-day all-day events) or " +
+			"'duration_minutes' (timed events only) to set the end. Start must not be in the past (today's all-day events are allowed). " +
+			"'remind_before_minutes' schedules a Telegram reminder N minutes before start. 'repeat' can be daily, weekly, monthly or yearly. " +
+			"Only the creating agent or the user in Telegram can change the event later.",
 	}, s.addEvent)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name: "list_events",
+		Description: "List calendar events with pagination, ordered by start time. Cancelled events are excluded unless 'include_cancelled' is true. " +
+			"By default starts from the beginning of today and has no upper bound; use 'from'/'to' (ISO 8601 or YYYY-MM-DD, date-only to includes the whole day) " +
+			"or 'days' to narrow the range. 'limit' defaults to 20 (max 200), 'offset' skips the first N events. " +
+			"Each event includes owner_type, owner_label and can_edit.",
+	}, s.listEvents)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "list_agenda",
@@ -229,10 +238,18 @@ type addEventInput struct {
 	Title               string `json:"title" jsonschema:"event title"`
 	Notes               string `json:"notes,omitempty" jsonschema:"optional details"`
 	StartAt             string `json:"start_at" jsonschema:"start: ISO 8601 with offset or local Moscow time; date YYYY-MM-DD creates an all-day event"`
-	EndAt               string `json:"end_at,omitempty" jsonschema:"optional exclusive end (ISO 8601 / local time / date for all-day events)"`
+	EndAt               string `json:"end_at,omitempty" jsonschema:"optional exclusive end (ISO 8601 / local time / date for all-day events); exclusive with duration_minutes"`
+	DurationMinutes     *int   `json:"duration_minutes,omitempty" jsonschema:"optional duration in minutes for timed events (alternative to end_at); exclusive with end_at"`
 	AllDay              bool   `json:"all_day,omitempty" jsonschema:"true for an all-day event; implied when start_at is date-only"`
 	RemindBeforeMinutes *int   `json:"remind_before_minutes,omitempty" jsonschema:"optional Telegram reminder N minutes before start"`
 	Repeat              string `json:"repeat,omitempty" jsonschema:"optional repeat: daily, weekly, monthly or yearly"`
+}
+
+func validateDurationMinutes(v int) error {
+	if v < 1 || v > 60*24*366 {
+		return fmt.Errorf("duration_minutes must be between 1 and 527040")
+	}
+	return nil
 }
 
 type eventResult struct {
@@ -267,6 +284,9 @@ func (s *Server) addEvent(_ context.Context, req *mcp.CallToolRequest, in addEve
 		Owner:               c.Owner,
 		OwnerLabel:          c.Label,
 	}
+	if strings.TrimSpace(in.EndAt) != "" && in.DurationMinutes != nil {
+		return nil, eventResult{}, fmt.Errorf("pass either end_at or duration_minutes, not both")
+	}
 	if strings.TrimSpace(in.EndAt) != "" {
 		end, endDateOnly, err := parseDateTime(in.EndAt, s.loc)
 		if err != nil {
@@ -275,6 +295,16 @@ func (s *Server) addEvent(_ context.Context, req *mcp.CallToolRequest, in addEve
 		if allDay || endDateOnly {
 			end = localMidnight(end, s.loc)
 		}
+		ei.EndAt = &end
+	}
+	if in.DurationMinutes != nil {
+		if err := validateDurationMinutes(*in.DurationMinutes); err != nil {
+			return nil, eventResult{}, err
+		}
+		if allDay {
+			return nil, eventResult{}, fmt.Errorf("duration_minutes is only for timed events; use end_at for all-day events")
+		}
+		end := start.Add(time.Duration(*in.DurationMinutes) * time.Minute)
 		ei.EndAt = &end
 	}
 	ev, err := s.st.CreateEvent(ei, now)
@@ -373,6 +403,108 @@ func (s *Server) listAgenda(_ context.Context, req *mcp.CallToolRequest, in list
 	}
 	for _, t := range ag.Overdue {
 		out.Overdue = append(out.Overdue, taskView(t, now, s.loc, c))
+	}
+	return nil, out, nil
+}
+
+// --- list_events ---
+
+type listEventsInput struct {
+	From             string `json:"from,omitempty" jsonschema:"optional range start: ISO 8601 or YYYY-MM-DD; defaults to start of today"`
+	To               string `json:"to,omitempty" jsonschema:"optional range end: ISO 8601 or YYYY-MM-DD (date-only includes the whole day); omit for no upper bound"`
+	Days             int    `json:"days,omitempty" jsonschema:"optional number of days from 'from' to set the upper bound (1..366); exclusive with to"`
+	Limit            int    `json:"limit,omitempty" jsonschema:"maximum number of events to return (default 20, max 200)"`
+	Offset           int    `json:"offset,omitempty" jsonschema:"number of events to skip (default 0)"`
+	IncludeCancelled bool   `json:"include_cancelled,omitempty" jsonschema:"include cancelled events (default false)"`
+}
+
+type listEventsResult struct {
+	From   string      `json:"from"`
+	To     string      `json:"to,omitempty"`
+	Total  int         `json:"total"`
+	Offset int         `json:"offset"`
+	Limit  int         `json:"limit"`
+	Count  int         `json:"count"`
+	Events []EventView `json:"events"`
+}
+
+func (s *Server) listEvents(_ context.Context, req *mcp.CallToolRequest, in listEventsInput) (*mcp.CallToolResult, listEventsResult, error) {
+	now := s.now()
+	c := s.resolveCaller(req)
+	dayStart, _ := s.st.DayBounds(now)
+
+	from := dayStart
+	if strings.TrimSpace(in.From) != "" {
+		t, dateOnly, err := parseDateTime(in.From, s.loc)
+		if err != nil {
+			return nil, listEventsResult{}, fmt.Errorf("from: %w", err)
+		}
+		if dateOnly {
+			from = localMidnight(t, s.loc)
+		} else {
+			from = t
+		}
+	}
+	if strings.TrimSpace(in.To) != "" && in.Days != 0 {
+		return nil, listEventsResult{}, fmt.Errorf("pass either to or days, not both")
+	}
+	var to *time.Time
+	if strings.TrimSpace(in.To) != "" {
+		t, dateOnly, err := parseDateTime(in.To, s.loc)
+		if err != nil {
+			return nil, listEventsResult{}, fmt.Errorf("to: %w", err)
+		}
+		if dateOnly {
+			_, dayEnd := s.st.DayBounds(t)
+			t = dayEnd
+		}
+		to = &t
+	} else if in.Days != 0 {
+		if in.Days < 1 || in.Days > 366 {
+			return nil, listEventsResult{}, fmt.Errorf("days must be between 1 and 366")
+		}
+		t := from.In(s.loc).AddDate(0, 0, in.Days).UTC()
+		to = &t
+	}
+	if to != nil && !to.After(from) {
+		return nil, listEventsResult{}, fmt.Errorf("to must be after from")
+	}
+	limit := in.Limit
+	if limit == 0 {
+		limit = 20
+	}
+	if limit < 1 || limit > 200 {
+		return nil, listEventsResult{}, fmt.Errorf("limit must be between 1 and 200")
+	}
+	if in.Offset < 0 {
+		return nil, listEventsResult{}, fmt.Errorf("offset must be non-negative")
+	}
+	events, err := s.st.ListEventsAll(from, to, in.IncludeCancelled)
+	if err != nil {
+		return nil, listEventsResult{}, err
+	}
+	total := len(events)
+	page := []*store.Event{}
+	if in.Offset < total {
+		end := in.Offset + limit
+		if end > total {
+			end = total
+		}
+		page = events[in.Offset:end]
+	}
+	out := listEventsResult{
+		From:   outTime(from, s.loc),
+		Total:  total,
+		Offset: in.Offset,
+		Limit:  limit,
+		Count:  len(page),
+		Events: make([]EventView, 0, len(page)),
+	}
+	if to != nil {
+		out.To = outTime(*to, s.loc)
+	}
+	for _, e := range page {
+		out.Events = append(out.Events, eventView(e, s.loc, c))
 	}
 	return nil, out, nil
 }
@@ -561,6 +693,7 @@ type updateEventInput struct {
 	Notes               *string `json:"notes,omitempty" jsonschema:"new notes"`
 	StartAt             *string `json:"start_at,omitempty" jsonschema:"new start: ISO 8601 / local Moscow time, or date YYYY-MM-DD for an all-day event"`
 	EndAt               *string `json:"end_at,omitempty" jsonschema:"new exclusive end time"`
+	DurationMinutes     *int    `json:"duration_minutes,omitempty" jsonschema:"set end as start + duration in minutes (timed events only); exclusive with end_at/clear_end"`
 	ClearEnd            bool    `json:"clear_end,omitempty" jsonschema:"remove the end time"`
 	AllDay              *bool   `json:"all_day,omitempty" jsonschema:"true for an all-day event, false for a timed event"`
 	RemindBeforeMinutes *int    `json:"remind_before_minutes,omitempty" jsonschema:"new reminder N minutes before start (0..527040)"`
@@ -583,6 +716,14 @@ func (s *Server) updateEvent(_ context.Context, req *mcp.CallToolRequest, in upd
 	}
 	if in.EndAt != nil && in.ClearEnd {
 		return nil, eventResult{}, fmt.Errorf("pass either end_at or clear_end, not both")
+	}
+	if in.DurationMinutes != nil && (in.EndAt != nil || in.ClearEnd) {
+		return nil, eventResult{}, fmt.Errorf("pass duration_minutes or end_at/clear_end, not both")
+	}
+	if in.DurationMinutes != nil {
+		if err := validateDurationMinutes(*in.DurationMinutes); err != nil {
+			return nil, eventResult{}, err
+		}
 	}
 	if in.RemindBeforeMinutes != nil && in.ClearRemind {
 		return nil, eventResult{}, fmt.Errorf("pass either remind_before_minutes or clear_remind, not both")
@@ -631,6 +772,21 @@ func (s *Server) updateEvent(_ context.Context, req *mcp.CallToolRequest, in upd
 	}
 	if in.ClearEnd {
 		patch.EndAt = store.OptionalTime{Set: true, Value: nil}
+	}
+	if in.DurationMinutes != nil {
+		effectiveAllDay := existing.AllDay
+		if patch.AllDay != nil {
+			effectiveAllDay = *patch.AllDay
+		}
+		if effectiveAllDay {
+			return nil, eventResult{}, fmt.Errorf("duration_minutes is only for timed events; use end_at for all-day events")
+		}
+		effectiveStart := existing.StartAt
+		if patch.StartAt != nil {
+			effectiveStart = *patch.StartAt
+		}
+		end := effectiveStart.Add(time.Duration(*in.DurationMinutes) * time.Minute)
+		patch.EndAt = store.OptionalTime{Set: true, Value: &end}
 	}
 	if in.RemindBeforeMinutes != nil {
 		patch.RemindBeforeMinutes = store.OptionalInt{Set: true, Value: in.RemindBeforeMinutes}

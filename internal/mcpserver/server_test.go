@@ -259,7 +259,7 @@ func TestToolsListed(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	want := []string{"add_event", "add_reminder", "add_task", "cancel_event", "cancel_reminder", "complete_task", "delete_task", "get_now", "list_agenda", "list_todos", "snooze_reminder", "update_event", "update_reminder", "update_task"}
+	want := []string{"add_event", "add_reminder", "add_task", "cancel_event", "cancel_reminder", "complete_task", "delete_task", "get_now", "list_agenda", "list_events", "list_todos", "snooze_reminder", "update_event", "update_reminder", "update_task"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}

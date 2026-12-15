@@ -181,7 +181,7 @@ func TestTaskListQuickDoneAndCardNavigation(t *testing.T) {
 	}
 	assertHasCallback(t, e.lastEditedCallbacks(t), fmt.Sprintf("qdone:%d:today", task1.ID))
 	e.press(t, 77, "nav:week")
-	if !strings.HasPrefix(e.lastEdited(t).Text, "🗓 Ближайшие 7 дней") {
+	if !strings.HasPrefix(e.lastEdited(t).Text, "🗓 <b>Ближайшие</b>") || !strings.Contains(e.lastEdited(t).Text, "⚪ <b>Позвонить</b> · до 14 декабря 2026, 18:00") || e.lastEdited(t).ParseMode != "HTML" {
 		t.Fatalf("nav week = %q", e.lastEdited(t).Text)
 	}
 
@@ -222,8 +222,8 @@ func TestEventCardActionsAndCancelConfirm(t *testing.T) {
 	e.press(t, 80, fmt.Sprintf("card:e:%d:week", ev.ID))
 	card := e.lastEdited(t)
 	for _, want := range []string{
-		fmt.Sprintf("🗓 Событие #%d", ev.ID), "Врач", "Когда: 15.12.2026 10:00–11:00",
-		"Заметка: —", "Напоминание: за 15 мин", "Повтор: ежедневно", "Статус: запланировано",
+		"🗓 <b>Врач</b>", "📅 Когда: 15 декабря 2026, 10:00–11:00", "⏱ Длительность: 1 ч",
+		"📝 Заметка: —", "🔔 Напоминание: за 15 мин", "🔁 Повтор: ежедневно", "📌 Статус: запланировано",
 	} {
 		if !strings.Contains(card.Text, want) {
 			t.Fatalf("event card missing %q:\n%s", want, card.Text)
@@ -253,7 +253,7 @@ func TestEventCardActionsAndCancelConfirm(t *testing.T) {
 	assertHasCallback(t, cbs, fmt.Sprintf("delok:e:%d:week", ev.ID))
 	assertHasCallback(t, cbs, fmt.Sprintf("card:e:%d:week", ev.ID))
 	e.press(t, 80, fmt.Sprintf("card:e:%d:week", ev.ID))
-	if !strings.Contains(e.lastEdited(t).Text, "🗓 Событие #1") {
+	if !strings.Contains(e.lastEdited(t).Text, "🗓 <b>Врач</b>") {
 		t.Fatalf("back to card failed: %q", e.lastEdited(t).Text)
 	}
 
@@ -263,7 +263,7 @@ func TestEventCardActionsAndCancelConfirm(t *testing.T) {
 	if e.lastAnswer(t) != "Событие отменено" {
 		t.Fatalf("answer = %q", e.lastAnswer(t))
 	}
-	if !strings.HasPrefix(e.lastEdited(t).Text, "🗓 Ближайшие 7 дней") || strings.Contains(e.lastEdited(t).Text, "Врач") {
+	if !strings.HasPrefix(e.lastEdited(t).Text, "🗓 <b>Ближайшие</b>") || strings.Contains(e.lastEdited(t).Text, "Врач") || e.lastEdited(t).ParseMode != "HTML" {
 		t.Fatalf("list after cancel = %q", e.lastEdited(t).Text)
 	}
 	got, _ := e.st.GetEvent(ev.ID)
@@ -278,7 +278,7 @@ func TestEventCardActionsAndCancelConfirm(t *testing.T) {
 	// Cancelled event card is read-only.
 	e.press(t, 80, fmt.Sprintf("card:e:%d:week", ev.ID))
 	card = e.lastEdited(t)
-	if !strings.Contains(card.Text, "Статус: отменено") {
+	if !strings.Contains(card.Text, "📌 Статус: отменено") {
 		t.Fatalf("cancelled card = %q", card.Text)
 	}
 	cbs = e.lastEditedCallbacks(t)
@@ -313,7 +313,7 @@ func TestReminderCardSnoozeEditDelete(t *testing.T) {
 	e.press(t, 81, fmt.Sprintf("card:r:%d:today", rem.ID))
 	card := e.lastEdited(t)
 	for _, want := range []string{
-		fmt.Sprintf("⏰ Напоминание #%d", rem.ID), "позвонить", "Когда: 14.12.2026 12:00", "Тип: самостоятельное", "Статус: ожидает",
+		fmt.Sprintf("⏰ <b>Напоминание #%d</b>", rem.ID), "📝 <b>позвонить</b>", "📅 Когда: 14 декабря 2026, 12:00", "🔗 Тип: самостоятельное", "📌 Статус: ожидает",
 	} {
 		if !strings.Contains(card.Text, want) {
 			t.Fatalf("reminder card missing %q:\n%s", want, card.Text)
@@ -338,7 +338,7 @@ func TestReminderCardSnoozeEditDelete(t *testing.T) {
 	if got.Status != store.ReminderPending || !got.FireAt.Equal(mskAt(t, 2026, 12, 14, 10, 10)) {
 		t.Fatalf("snoozed reminder = %+v", got)
 	}
-	if !strings.Contains(e.lastEdited(t).Text, "Когда: 14.12.2026 10:10") {
+	if !strings.Contains(e.lastEdited(t).Text, "📅 Когда: 14 декабря 2026, 10:10") || e.lastEdited(t).ParseMode != "HTML" {
 		t.Fatalf("snoozed card = %q", e.lastEdited(t).Text)
 	}
 	if !strings.Contains(e.lastAnswer(t), "Напомню позже") {
@@ -379,7 +379,7 @@ func TestReminderCardSnoozeEditDelete(t *testing.T) {
 	}
 	e.press(t, 82, fmt.Sprintf("card:r:%d:today", taskRem.ID))
 	card = e.lastEdited(t)
-	if !strings.Contains(card.Text, "Тип: задачи") || !strings.Contains(card.Text, "Статус: ожидает") {
+	if !strings.Contains(card.Text, "🔗 Тип: к задаче") || !strings.Contains(card.Text, "📌 Статус: ожидает") || !strings.Contains(card.Text, "📎 Связано с: «Позвонить врачу»") {
 		t.Fatalf("attached reminder card = %q", card.Text)
 	}
 	cbs = e.lastEditedCallbacks(t)
@@ -468,9 +468,10 @@ func TestOwnerLabelsInListsCardsAndReminders(t *testing.T) {
 
 	// Upcoming list shows the agent event marker.
 	e.say(t, btnUpcoming)
-	eventLineText := lineContaining(e.lastText(t), "Агентское событие")
-	if !strings.Contains(eventLineText, "🤖 «Агент А — напоминания»") {
-		t.Fatalf("agent event line = %q", eventLineText)
+	weekText := e.lastText(t)
+	eventLineText := lineContaining(weekText, "Агентское событие")
+	if !strings.Contains(eventLineText, "<b>Агентское событие</b>") || !strings.Contains(weekText, "🤖 Создано агентом: «Агент А — напоминания»") || e.lastSent(t).ParseMode != "HTML" {
+		t.Fatalf("agent event line = %q (week=%q)", eventLineText, weekText)
 	}
 
 	// Card refreshes the title from the resolver rather than using the stale snapshot.
@@ -529,9 +530,9 @@ func TestOwnerLabelsInListsCardsAndReminders(t *testing.T) {
 	longTitle := strings.Repeat("Очень длинное название сессии ", 4)
 	resolver.Set("ses_a", longTitle)
 	e.say(t, btnUpcoming)
-	longLine := lineContaining(e.lastText(t), "Агентское событие")
-	if !strings.Contains(longLine, "…»") || strings.Contains(longLine, longTitle) {
-		t.Fatalf("long label line = %q", longLine)
+	longWeek := e.lastText(t)
+	if !strings.Contains(longWeek, "Агентское событие") || !strings.Contains(longWeek, "…»") || strings.Contains(longWeek, longTitle) {
+		t.Fatalf("long label week = %q", longWeek)
 	}
 	e.press(t, 90, fmt.Sprintf("card:e:%d:today", agentEvent.ID))
 	if strings.Contains(e.lastEdited(t).Text, longTitle) || !strings.Contains(e.lastEdited(t).Text, "…»") {

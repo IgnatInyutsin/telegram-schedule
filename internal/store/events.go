@@ -368,6 +368,36 @@ func (s *Store) ListEvents(from, to time.Time) ([]*Event, error) {
 	return out, rows.Err()
 }
 
+// ListEventsAll returns events starting at or after from (optionally before
+// to), ordered by start time. Cancelled events are excluded unless requested.
+func (s *Store) ListEventsAll(from time.Time, to *time.Time, includeCancelled bool) ([]*Event, error) {
+	query := `SELECT ` + eventColumns + ` FROM events WHERE start_at >= ?`
+	args := []any{fmtTime(from)}
+	if !includeCancelled {
+		query += ` AND status = ?`
+		args = append(args, EventScheduled)
+	}
+	if to != nil {
+		query += ` AND start_at < ?`
+		args = append(args, fmtTime(*to))
+	}
+	query += ` ORDER BY start_at ASC, id ASC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Event{}
+	for rows.Next() {
+		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // GenerateNextOccurrences materializes the next occurrence for repeating
 // events whose current occurrence has already started. Missed occurrences are
 // skipped; only the next upcoming one is created. It returns the created events.

@@ -23,6 +23,7 @@ const (
 
 	viewLimit      = 15
 	todoPageSize   = 15
+	eventPageSize  = 8
 	priorityLegend = "Приоритет: 🔴 критический · 🟠 важный · ⚪ обычный"
 )
 
@@ -131,14 +132,6 @@ func originForTodoPage(page int) string {
 	return fmt.Sprintf("todo_p%d", page)
 }
 
-func eventLine(e *store.Event, loc *time.Location) string {
-	s := eventWhen(e, loc) + " — " + e.Title
-	if e.Repeat != "" {
-		s += " 🔁"
-	}
-	return s
-}
-
 func taskAgendaLine(t *store.Task, loc *time.Location) string {
 	s := t.Title
 	if d := taskDeadline(t, loc); d != "" {
@@ -240,6 +233,12 @@ func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegr
 	if page, ok := todoPageFromOrigin(origin); ok {
 		return b.buildTodoView(ctx, page)
 	}
+	if page, ok := weekPageFromOrigin(origin); ok {
+		return b.buildUpcomingView(ctx, page)
+	}
+	if view, page, ok := eventOriginParse(origin); ok {
+		return b.buildEventsView(ctx, view, page)
+	}
 	now := b.now()
 	labelFor := b.labelFor(ctx)
 	switch origin {
@@ -328,7 +327,8 @@ func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegr
 				if remaining == 0 {
 					break
 				}
-				line := fmt.Sprintf("%d. %s — %s%s", nextNum, formatDateTime(r.FireAt, b.loc), r.Text, creatorMark(labelFor(r.Owner, r.OwnerLabel)))
+				linked := b.reminderLinkedTitle(r)
+				line := fmt.Sprintf("%d. %s%s", nextNum, reminderLinePlain(r, linked, b.loc), creatorMark(labelFor(r.Owner, r.OwnerLabel)))
 				sb.WriteString("\n")
 				sb.WriteString(line)
 				entries = append(entries, listEntry{kind: "r", id: r.ID})
@@ -477,6 +477,99 @@ func (b *Bot) buildTodoView(ctx context.Context, page int) (string, *telegram.In
 	return truncate(sb.String(), 3900), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}, nil
 }
 
+// buildEventsView renders event-only lists (7-day view and all upcoming events)
+// grouped by day with prettier HTML formatting and pagination.
+func (b *Bot) buildEventsView(ctx context.Context, view string, page int) (string, *telegram.InlineKeyboardMarkup, error) {
+	now := b.now()
+	from, _ := b.st.DayBounds(now)
+	today := from.In(b.loc)
+
+	var events []*store.Event
+	var header, emptyMsg string
+	var err error
+	switch view {
+	case "events":
+		to := from.In(b.loc).AddDate(0, 0, 7).UTC()
+		events, err = b.st.ListEvents(from, to)
+		lastDay := from.In(b.loc).AddDate(0, 0, 6)
+		header = "📆 <b>События</b> · " + escHTML(prettyDateRange(from, lastDay, b.loc, true))
+		emptyMsg = "На ближайшие 7 дней событий нет."
+	case "all_events":
+		events, err = b.st.ListEventsAll(from, nil, false)
+		header = "📋 <b>Все события</b>"
+		emptyMsg = "Предстоящих событий нет."
+	default:
+		return "", nil, fmt.Errorf("unknown events view %q", view)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if len(events) == 0 {
+		return header + "\n\n" + emptyMsg, nil, nil
+	}
+
+	total := len(events)
+	totalPages := (total + eventPageSize - 1) / eventPageSize
+	if page < 1 {
+		page = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * eventPageSize
+	end := start + eventPageSize
+	if end > total {
+		end = total
+	}
+	origin := eventOriginFor(view, page)
+	labelFor := b.labelFor(ctx)
+
+	var sb strings.Builder
+	sb.WriteString(header)
+	if totalPages > 1 {
+		fmt.Fprintf(&sb, " · страница %d из %d (всего %d)", page, totalPages, total)
+	}
+
+	rows := make([][]telegram.InlineKeyboardButton, 0, end-start+1)
+	prevKey := ""
+	for i := start; i < end; i++ {
+		e := events[i]
+		lt := e.StartAt.In(b.loc)
+		day := time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, b.loc)
+		key := day.Format("2006-01-02")
+		if key != prevKey {
+			sb.WriteString("\n\n")
+			sb.WriteString(eventDayHeadingHTML(day, today, b.loc))
+			prevKey = key
+		}
+		sb.WriteString("\n")
+		sb.WriteString(eventLineHTML(e, b.loc, labelFor(e.Owner, e.OwnerLabel)))
+
+		num := i + 1
+		timeLabel := e.StartAt.In(b.loc).Format("15:04")
+		if e.AllDay {
+			timeLabel = "Весь день"
+		}
+		buttonText := fmt.Sprintf("%d. %s · %s", num, timeLabel, truncate(e.Title, 18))
+		rows = append(rows, []telegram.InlineKeyboardButton{
+			btn(buttonText, fmt.Sprintf("card:e:%d:%s", e.ID, origin)),
+		})
+	}
+	if totalPages > 1 {
+		var navRow []telegram.InlineKeyboardButton
+		if page > 1 {
+			navRow = append(navRow, btn("⬅️ Назад", "nav:"+eventOriginFor(view, page-1)))
+		}
+		if page < totalPages {
+			navRow = append(navRow, btn("Вперёд ➡️", "nav:"+eventOriginFor(view, page+1)))
+		}
+		if len(navRow) > 0 {
+			rows = append(rows, navRow)
+		}
+	}
+	return sb.String(), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}, nil
+}
+
 func (b *Bot) showToday(ctx context.Context, chatID int64) error {
 	text, markup, err := b.buildListView(ctx, "today")
 	if err != nil {
@@ -490,7 +583,7 @@ func (b *Bot) showUpcoming(ctx context.Context, chatID int64) error {
 	if err != nil {
 		return err
 	}
-	return b.sendText(ctx, chatID, text, markupOrNil(markup))
+	return b.sendTextHTML(ctx, chatID, text, markupOrNil(markup))
 }
 
 func (b *Bot) showTodo(ctx context.Context, chatID int64) error {
@@ -499,6 +592,22 @@ func (b *Bot) showTodo(ctx context.Context, chatID int64) error {
 		return err
 	}
 	return b.sendText(ctx, chatID, text, markupOrNil(markup))
+}
+
+func (b *Bot) showEvents(ctx context.Context, chatID int64) error {
+	text, markup, err := b.buildListView(ctx, "events")
+	if err != nil {
+		return err
+	}
+	return b.sendTextHTML(ctx, chatID, text, markupOrNil(markup))
+}
+
+func (b *Bot) showAllEvents(ctx context.Context, chatID int64) error {
+	text, markup, err := b.buildListView(ctx, "all_events")
+	if err != nil {
+		return err
+	}
+	return b.sendTextHTML(ctx, chatID, text, markupOrNil(markup))
 }
 
 func (b *Bot) startAdd(ctx context.Context, chatID int64) error {
@@ -514,11 +623,11 @@ func (b *Bot) cancelAdd(ctx context.Context, chatID int64) error {
 func addPrompt(kind string) string {
 	switch kind {
 	case kindTask:
-		return "Введите задачу.\nНапример: «завтра 10:00 врач» или просто «купить хлеб» (без срока).\nМожно повторять: «ежедневно зарядка 09:00»."
+		return "Опишите задачу: название и срок одной строкой или только название.\nНапример: «завтра 10:00 врач», «20.12 сдать отчёт», «ежедневно зарядка 09:00» или «купить хлеб».\nДальше можно настроить поля кнопками."
 	case kindEvent:
-		return "Введите событие.\nНапример: «завтра 10:00 врач» или «20.12 весь день отпуск».\nМожно повторять: «еженедельно в пятницу 18:00 планёрка»."
+		return "Опишите событие: название и дата/время одной строкой или только название.\nНапример: «завтра 10:00–11:30 врач», «с 20.12 по 25.12 отпуск», «завтра в 10:00 на 1 час созвон».\nМожно повторять: «еженедельно в пятницу 18:00 планёрка».\nДальше можно настроить поля кнопками."
 	default:
-		return "Введите напоминание.\nНапример: «через 2 часа выключить духовку» или «завтра 9:00 позвонить»."
+		return "Опишите напоминание: текст и время одной строкой или только текст.\nНапример: «через 2 часа выключить духовку» или «завтра 9:00 позвонить».\nДальше можно настроить поля кнопками."
 	}
 }
 
@@ -537,7 +646,7 @@ func (b *Bot) handleAddInputIfActive(ctx context.Context, chatID int64, text str
 	case btnCancel, "/cancel":
 		b.clearAddState(chatID)
 		return true, b.sendText(ctx, chatID, "Отмена.", mainMenu())
-	case btnToday, btnUpcoming, btnTodo:
+	case btnToday, btnUpcoming, btnEvents, btnAllEvents, btnTodo, "/today", "/upcoming", "/events", "/all_events", "/todo":
 		// Leave the dialog and let the main menu handle navigation.
 		b.clearAddState(chatID)
 		return false, nil
@@ -562,7 +671,15 @@ func (b *Bot) handleAddInputIfActive(ctx context.Context, chatID int64, text str
 		return true, b.sendText(ctx, chatID, addPrompt(kind), cancelMenu())
 	}
 
-	// Input step.
+	// Input step: tasks, events and reminders use flexible constructors with preview.
+	switch st.Kind {
+	case kindTask:
+		return true, b.startTaskWizard(ctx, chatID, text)
+	case kindEvent:
+		return true, b.startEventWizard(ctx, chatID, text)
+	case kindReminder:
+		return true, b.startReminderWizard(ctx, chatID, text)
+	}
 	return true, b.processAddInput(ctx, chatID, st.Kind, text)
 }
 

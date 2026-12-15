@@ -12,9 +12,11 @@ import (
 )
 
 type SentMessage struct {
-	ChatID int64
-	Text   string
-	Markup json.RawMessage
+	MessageID int64
+	ChatID    int64
+	Text      string
+	Markup    json.RawMessage
+	ParseMode string
 }
 
 type EditCall struct {
@@ -28,6 +30,7 @@ type EditTextCall struct {
 	MessageID int64
 	Text      string
 	Markup    json.RawMessage
+	ParseMode string
 }
 
 type Fake struct {
@@ -205,15 +208,16 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var chatID int64
-		var text string
+		var text, parseMode string
 		decode("chat_id", &chatID)
 		decode("text", &text)
+		decode("parse_mode", &parseMode)
 		var markup json.RawMessage
 		if raw, ok := body["reply_markup"]; ok {
 			markup = append(json.RawMessage(nil), raw...)
 		}
-		f.sent = append(f.sent, SentMessage{ChatID: chatID, Text: text, Markup: markup})
 		f.nextMsgID++
+		f.sent = append(f.sent, SentMessage{MessageID: f.nextMsgID, ChatID: chatID, Text: text, Markup: markup, ParseMode: parseMode})
 		okResult(w, telegram.Message{
 			MessageID: f.nextMsgID,
 			Chat:      &telegram.Chat{ID: chatID, Type: "private"},
@@ -235,15 +239,16 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var chatID, messageID int64
-		var text string
+		var text, parseMode string
 		decode("chat_id", &chatID)
 		decode("message_id", &messageID)
 		decode("text", &text)
+		decode("parse_mode", &parseMode)
 		var markup json.RawMessage
 		if raw, ok := body["reply_markup"]; ok {
 			markup = append(json.RawMessage(nil), raw...)
 		}
-		f.editedTexts = append(f.editedTexts, EditTextCall{ChatID: chatID, MessageID: messageID, Text: text, Markup: markup})
+		f.editedTexts = append(f.editedTexts, EditTextCall{ChatID: chatID, MessageID: messageID, Text: text, Markup: markup, ParseMode: parseMode})
 		okResult(w, true)
 	case "answerCallbackQuery":
 		f.mu.Lock()

@@ -16,6 +16,7 @@ var ErrEmpty = errors.New("не указан текст")
 type Result struct {
 	Title    string
 	At       *time.Time // UTC; nil when no date/time expression was found
+	EndAt    *time.Time // UTC; optional event end (exclusive for all-day ranges)
 	DateOnly bool       // only a date was given (no time of day)
 	AllDay   bool       // explicit "весь день" marker
 	Repeat   string     // "", daily, weekly, monthly, yearly
@@ -46,7 +47,109 @@ var (
 	reAllDay       = regexp.MustCompile(`(?i)^весь\s+день(?:[\s,]+|$)`)
 	reTime         = regexp.MustCompile(`^(?:в\s+|к\s+)?(\d{1,2}):(\d{2})(?:[\s,]+|$)`)
 	reTrailingTime = regexp.MustCompile(`^(.*\S)\s+(?:в\s+|к\s+)?(\d{1,2}):(\d{2})\s*$`)
+
+	reAllDayRange = regexp.MustCompile(`(?i)^(?:с\s+)?(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\s*(?:[-–—]|по)\s*(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?:[\s,]+|$)`)
+	reTimeRange1  = regexp.MustCompile(`(?i)^с\s+(\d{1,2}):(\d{2})\s+до\s+(\d{1,2}):(\d{2})(?:[\s,]+|$)`)
+	reTimeRange2  = regexp.MustCompile(`^(?:в\s+|к\s+)?(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})(?:[\s,]+|$)`)
+	reTimeRange3  = regexp.MustCompile(`(?i)^(?:в\s+|к\s+)?(\d{1,2}):(\d{2})\s+до\s+(\d{1,2}):(\d{2})(?:[\s,]+|$)`)
+	reDuration    = regexp.MustCompile(`(?i)^на\s+(\d+)\s*(минут[ауы]?|минуты|мин|час(?:а|ов)?|ч|день|дня|дней)(?:[\s,]+|$)`)
 )
+
+// parseDurationPrefix parses "на 1 час ...", "на 30 минут ...", "на 2 дня ...".
+func parseDurationPrefix(s string) (minutes int, days int, rest string, ok bool, err error) {
+	sm := reDuration.FindStringSubmatch(s)
+	if sm == nil {
+		return 0, 0, s, false, nil
+	}
+	n, _ := strconv.Atoi(sm[1])
+	if n <= 0 {
+		return 0, 0, "", false, fmt.Errorf("длительность должна быть больше нуля")
+	}
+	unit := strings.ToLower(sm[2])
+	switch {
+	case strings.HasPrefix(unit, "мин"):
+		minutes = n
+	case strings.HasPrefix(unit, "ч"):
+		minutes = n * 60
+	case unit == "день" || unit == "дня" || unit == "дней":
+		days = n
+	default:
+		return 0, 0, "", false, fmt.Errorf("не понял длительность: %s", sm[2])
+	}
+	return minutes, days, s[len(sm[0]):], true, nil
+}
+
+// parseTimeRange parses "с 10:00 до 11:30", "10:00-11:30", "10:00 до 11:30".
+func parseTimeRange(s string) (sh, smin, eh, emin int, rest string, ok bool, err error) {
+	var m []string
+	for _, re := range []*regexp.Regexp{reTimeRange1, reTimeRange2, reTimeRange3} {
+		if m = re.FindStringSubmatch(s); m != nil {
+			break
+		}
+	}
+	if m == nil {
+		return 0, 0, 0, 0, s, false, nil
+	}
+	sh, _ = strconv.Atoi(m[1])
+	smin, _ = strconv.Atoi(m[2])
+	eh, _ = strconv.Atoi(m[3])
+	emin, _ = strconv.Atoi(m[4])
+	if sh > 23 || smin > 59 || eh > 23 || emin > 59 {
+		return 0, 0, 0, 0, "", false, fmt.Errorf("некорректное время: %s–%s", m[1]+":"+m[2], m[3]+":"+m[4])
+	}
+	if eh*60+emin <= sh*60+smin {
+		return 0, 0, 0, 0, "", false, fmt.Errorf("время окончания должно быть позже начала")
+	}
+	return sh, smin, eh, emin, s[len(m[0]):], true, nil
+}
+
+// parseAllDayRange parses "20.12–25.12 отпуск" / "с 20.12 по 25.12 отпуск".
+// The end date is inclusive for the user; EndAt is stored exclusive (next day midnight).
+func parseAllDayRange(s string, today time.Time, loc *time.Location) (start, endExclusive time.Time, rest string, ok bool, err error) {
+	sm := reAllDayRange.FindStringSubmatch(s)
+	if sm == nil {
+		return time.Time{}, time.Time{}, s, false, nil
+	}
+	sd, _ := strconv.Atoi(sm[1])
+	smo, _ := strconv.Atoi(sm[2])
+	ed, _ := strconv.Atoi(sm[4])
+	emo, _ := strconv.Atoi(sm[5])
+	sy := today.Year()
+	sYearSpecified := sm[3] != ""
+	if sYearSpecified {
+		sy, _ = strconv.Atoi(sm[3])
+	}
+	sdDate, valid := validDate(sy, smo, sd, loc)
+	if !valid {
+		return time.Time{}, time.Time{}, "", false, fmt.Errorf("некорректная дата: %02d.%02d", sd, smo)
+	}
+	if !sYearSpecified && sdDate.Before(today) {
+		sy++
+		sdDate, _ = validDate(sy, smo, sd, loc)
+	}
+	ey := sy
+	eYearSpecified := sm[6] != ""
+	if eYearSpecified {
+		ey, _ = strconv.Atoi(sm[6])
+	}
+	edDate, valid := validDate(ey, emo, ed, loc)
+	if !valid {
+		return time.Time{}, time.Time{}, "", false, fmt.Errorf("некорректная дата: %02d.%02d", ed, emo)
+	}
+	if !eYearSpecified && edDate.Before(sdDate) {
+		if !sYearSpecified && emo == smo {
+			return time.Time{}, time.Time{}, "", false, fmt.Errorf("дата окончания раньше даты начала: %02d.%02d", ed, emo)
+		}
+		ey++
+		edDate, _ = validDate(ey, emo, ed, loc)
+	}
+	if edDate.Before(sdDate) {
+		return time.Time{}, time.Time{}, "", false, fmt.Errorf("дата окончания раньше даты начала: %02d.%02d", ed, emo)
+	}
+	start = sdDate.UTC()
+	endExclusive = edDate.AddDate(0, 0, 1).UTC()
+	return start, endExclusive, s[len(sm[0]):], true, nil
+}
 
 func cleanTitle(s string) (string, error) {
 	s = strings.TrimSpace(s)
@@ -91,6 +194,55 @@ func validDate(y, mo, d int, loc *time.Location) (time.Time, bool) {
 	return t, true
 }
 
+func addDurationFrom(start time.Time, minutes, days int, loc *time.Location) time.Time {
+	t := start
+	if days > 0 {
+		t = t.In(loc).AddDate(0, 0, days).UTC()
+	}
+	if minutes > 0 {
+		t = t.Add(time.Duration(minutes) * time.Minute)
+	}
+	return t
+}
+
+// applyTimedDuration consumes an optional "на 1 час"/"на 30 минут" prefix and
+// sets EndAt relative to the timed start.
+func applyTimedDuration(res *Result, rest string, start time.Time, loc *time.Location) (string, error) {
+	minutes, days, rest2, ok, err := parseDurationPrefix(rest)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return rest, nil
+	}
+	end := addDurationFrom(start, minutes, days, loc)
+	if !end.After(start) {
+		return "", fmt.Errorf("длительность должна быть больше нуля")
+	}
+	res.EndAt = &end
+	return rest2, nil
+}
+
+// applyAllDayDuration consumes an optional "на 2 дня" prefix for an all-day start.
+func applyAllDayDuration(res *Result, rest string, start time.Time, loc *time.Location) (string, error) {
+	minutes, days, rest2, ok, err := parseDurationPrefix(rest)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return rest, nil
+	}
+	if minutes > 0 {
+		return "", fmt.Errorf("для длительности в часах укажите время начала")
+	}
+	end := addDurationFrom(start, 0, days, loc)
+	if !end.After(start) {
+		return "", fmt.Errorf("длительность должна быть больше нуля")
+	}
+	res.EndAt = &end
+	return rest2, nil
+}
+
 // Parse extracts a title and an optional time expression from input.
 func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 	if loc == nil {
@@ -124,6 +276,22 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 		return Result{}, ErrEmpty
 	}
 
+	// All-day ranges: "с 20.12 по 25.12 отпуск" / "20.12–25.12 отпуск".
+	if start, end, rest, ok, err := parseAllDayRange(s, today, loc); err != nil {
+		return Result{}, err
+	} else if ok {
+		title, err := cleanTitle(rest)
+		if err != nil {
+			return Result{}, err
+		}
+		res.Title = title
+		res.At = &start
+		res.EndAt = &end
+		res.DateOnly = true
+		res.AllDay = true
+		return res, nil
+	}
+
 	// Relative expressions: "через 2 часа ...".
 	if sm := reRelative.FindStringSubmatch(s); sm != nil {
 		n, _ := strconv.Atoi(sm[1])
@@ -143,12 +311,16 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 		default:
 			return Result{}, fmt.Errorf("не понял срок: %s", sm[2])
 		}
-		title, err := cleanTitle(s[len(sm[0]):])
+		res.At = &at
+		rest, err := applyTimedDuration(&res, s[len(sm[0]):], at, loc)
+		if err != nil {
+			return Result{}, err
+		}
+		title, err := cleanTitle(rest)
 		if err != nil {
 			return Result{}, err
 		}
 		res.Title = title
-		res.At = &at
 		return res, nil
 	}
 
@@ -168,22 +340,50 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 			res.AllDay = true
 			rest = rest[len(all):]
 		}
-		h, m, afterTime, hasTime, err := parseClock(rest)
-		if err != nil {
-			return Result{}, err
-		}
-		if hasTime && !res.AllDay {
-			at := atLocal(baseDate, h, m, loc)
-			if !at.After(now) && word == "сегодня" {
-				return Result{}, fmt.Errorf("время уже прошло: %s", sm[1]+" "+fmt.Sprintf("%02d:%02d", h, m))
+		if !res.AllDay {
+			if sh, smin, eh, emin, after, ok, err := parseTimeRange(rest); err != nil {
+				return Result{}, err
+			} else if ok {
+				at := atLocal(baseDate, sh, smin, loc)
+				end := atLocal(baseDate, eh, emin, loc)
+				if !end.After(at) {
+					return Result{}, fmt.Errorf("время окончания должно быть позже начала")
+				}
+				if !at.After(now) && word == "сегодня" {
+					return Result{}, fmt.Errorf("время уже прошло: %s", sm[1]+" "+fmt.Sprintf("%02d:%02d", sh, smin))
+				}
+				rest = after
+				res.At = &at
+				res.EndAt = &end
+				res.DateOnly = false
+			} else {
+				h, m, afterTime, hasTime, err := parseClock(rest)
+				if err != nil {
+					return Result{}, err
+				}
+				if hasTime {
+					at := atLocal(baseDate, h, m, loc)
+					if !at.After(now) && word == "сегодня" {
+						return Result{}, fmt.Errorf("время уже прошло: %s", sm[1]+" "+fmt.Sprintf("%02d:%02d", h, m))
+					}
+					res.At = &at
+					res.DateOnly = false
+					rest, err = applyTimedDuration(&res, afterTime, at, loc)
+					if err != nil {
+						return Result{}, err
+					}
+				}
 			}
-			rest = afterTime
-			res.At = &at
-			res.DateOnly = false
-		} else {
+		}
+		if res.At == nil {
 			at := baseDate.UTC()
 			res.At = &at
 			res.DateOnly = true
+			var err error
+			rest, err = applyAllDayDuration(&res, rest, at, loc)
+			if err != nil {
+				return Result{}, err
+			}
 		}
 		title, err := cleanTitle(rest)
 		if err != nil {
@@ -245,37 +445,94 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 			res.AllDay = true
 			rest = rest[len(all):]
 		}
-		h, m, afterTime, hasTime, err := parseClock(rest)
-		if err != nil {
-			return Result{}, err
+		if !res.AllDay {
+			if sh, smin, eh, emin, after, ok, err := parseTimeRange(rest); err != nil {
+				return Result{}, err
+			} else if ok {
+				at := atLocal(baseDate, sh, smin, loc)
+				end := atLocal(baseDate, eh, emin, loc)
+				if isWeekday && baseDate.Equal(today) && !at.After(now) {
+					baseDate = baseDate.AddDate(0, 0, 7)
+					at = atLocal(baseDate, sh, smin, loc)
+					end = atLocal(baseDate, eh, emin, loc)
+				}
+				if !isWeekday && !yearSpecified && !at.After(now) {
+					nextYear := time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc)
+					at = atLocal(nextYear, sh, smin, loc)
+					end = atLocal(nextYear, eh, emin, loc)
+				}
+				if !end.After(at) {
+					return Result{}, fmt.Errorf("время окончания должно быть позже начала")
+				}
+				rest = after
+				res.At = &at
+				res.EndAt = &end
+				res.DateOnly = false
+			} else {
+				h, m, afterTime, hasTime, err := parseClock(rest)
+				if err != nil {
+					return Result{}, err
+				}
+				if hasTime {
+					at := atLocal(baseDate, h, m, loc)
+					if isWeekday && baseDate.Equal(today) && !at.After(now) {
+						// Today's weekday with a passed time means next week.
+						baseDate = baseDate.AddDate(0, 0, 7)
+						at = atLocal(baseDate, h, m, loc)
+					}
+					if !isWeekday && !yearSpecified && !at.After(now) {
+						// No year given and the moment is already past: next year.
+						at = atLocal(time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc), h, m, loc)
+					}
+					res.At = &at
+					res.DateOnly = false
+					rest, err = applyTimedDuration(&res, afterTime, at, loc)
+					if err != nil {
+						return Result{}, err
+					}
+				}
+			}
 		}
-		if hasTime && !res.AllDay {
-			at := atLocal(baseDate, h, m, loc)
-			if isWeekday && baseDate.Equal(today) && !at.After(now) {
-				// Today's weekday with a passed time means next week.
-				baseDate = baseDate.AddDate(0, 0, 7)
-				at = atLocal(baseDate, h, m, loc)
-			}
-			if !isWeekday && !yearSpecified && !at.After(now) {
-				// No year given and the moment is already past: next year.
-				at = atLocal(time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc), h, m, loc)
-			}
-			rest = afterTime
-			res.At = &at
-			res.DateOnly = false
-		} else {
+		if res.At == nil {
 			at := baseDate.UTC()
 			if !isWeekday && !yearSpecified && baseDate.Before(today) {
 				at = time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc).UTC()
 			}
 			res.At = &at
 			res.DateOnly = true
+			var err error
+			rest, err = applyAllDayDuration(&res, rest, at, loc)
+			if err != nil {
+				return Result{}, err
+			}
 		}
 		title, err := cleanTitle(rest)
 		if err != nil {
 			return Result{}, err
 		}
 		res.Title = title
+		return res, nil
+	}
+
+	// Time range without a date: "10:00–11:30 врач".
+	if sh, smin, eh, emin, after, ok, err := parseTimeRange(s); err != nil {
+		return Result{}, err
+	} else if ok {
+		baseDate := today
+		at := atLocal(baseDate, sh, smin, loc)
+		if !at.After(now) {
+			baseDate = today.AddDate(0, 0, 1)
+			at = atLocal(baseDate, sh, smin, loc)
+		}
+		end := atLocal(baseDate, eh, emin, loc)
+		title, err := cleanTitle(after)
+		if err != nil {
+			return Result{}, err
+		}
+		res.Title = title
+		res.At = &at
+		res.EndAt = &end
+		res.DateOnly = false
 		return res, nil
 	}
 
@@ -287,13 +544,17 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 		if !at.After(now) {
 			at = atLocal(today.AddDate(0, 0, 1), h, m, loc)
 		}
-		title, err := cleanTitle(afterTime)
+		res.At = &at
+		res.DateOnly = false
+		rest, err := applyTimedDuration(&res, afterTime, at, loc)
+		if err != nil {
+			return Result{}, err
+		}
+		title, err := cleanTitle(rest)
 		if err != nil {
 			return Result{}, err
 		}
 		res.Title = title
-		res.At = &at
-		res.DateOnly = false
 		return res, nil
 	}
 
