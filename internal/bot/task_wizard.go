@@ -66,9 +66,18 @@ func taskCardHTML(t *store.Task, loc *time.Location) string {
 	} else {
 		sb.WriteString("📅 Срок: не задан\n")
 	}
+	autoDue := t.Status == store.TaskOpen && t.Priority == 2 && t.DueAt != nil && !t.DueDateOnly
 	if t.RemindAt != nil {
+		line := prettyDateTime(*t.RemindAt, loc, true)
+		if autoDue {
+			line += " + в срок " + prettyDateTime(*t.DueAt, loc, true)
+		}
 		sb.WriteString("⏰ Напоминание: ")
-		sb.WriteString(escHTML(prettyDateTime(*t.RemindAt, loc, true)))
+		sb.WriteString(escHTML(line))
+		sb.WriteString("\n")
+	} else if autoDue {
+		sb.WriteString("⏰ Напоминание: в срок ")
+		sb.WriteString(escHTML(prettyDateTime(*t.DueAt, loc, true)))
 		sb.WriteString("\n")
 	} else {
 		sb.WriteString("⏰ Напоминание: нет\n")

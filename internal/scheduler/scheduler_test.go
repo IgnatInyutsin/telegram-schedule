@@ -21,11 +21,42 @@ type sentCall struct {
 	fireAt     time.Time
 }
 
+type digestCall struct {
+	taskIDs []int64
+}
+
 type fakeSender struct {
-	mu        sync.Mutex
-	calls     []sentCall
-	failures  int // number of upcoming calls that should fail
-	failError error
+	mu             sync.Mutex
+	calls          []sentCall
+	failures       int // number of upcoming calls that should fail
+	failError      error
+	digests        []digestCall
+	digestFailures int
+}
+
+func (f *fakeSender) SendCriticalDigest(_ context.Context, tasks []*store.Task) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.digestFailures > 0 {
+		f.digestFailures--
+		return errors.New("telegram unavailable")
+	}
+	ids := make([]int64, 0, len(tasks))
+	for _, t := range tasks {
+		ids = append(ids, t.ID)
+	}
+	f.digests = append(f.digests, digestCall{taskIDs: ids})
+	return nil
+}
+
+func (f *fakeSender) Digests() []digestCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]digestCall, len(f.digests))
+	for i, d := range f.digests {
+		out[i] = digestCall{taskIDs: append([]int64(nil), d.taskIDs...)}
+	}
+	return out
 }
 
 func (f *fakeSender) SendReminder(_ context.Context, rem *store.Reminder, task *store.Task, event *store.Event) error {
@@ -316,10 +347,14 @@ func TestRecurringEventReminderFlow(t *testing.T) {
 	if len(calls) != 1 || calls[0].eventID != ev.ID {
 		t.Fatalf("first reminder calls = %+v", calls)
 	}
-	// At event start the next occurrence is generated.
+	// At event start the start reminder fires and the next occurrence is generated.
 	*nowPtr = start
 	if err := sched.Tick(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	calls = sender.Calls()
+	if len(calls) != 2 || calls[1].eventID != ev.ID || !calls[1].fireAt.Equal(start) {
+		t.Fatalf("start reminder calls = %+v", calls)
 	}
 	events, _ := st.ListEvents(start, mskAt(t, 2026, 12, 16, 0, 0))
 	if len(events) != 2 {
@@ -329,13 +364,13 @@ func TestRecurringEventReminderFlow(t *testing.T) {
 	if !events[1].StartAt.Equal(mskAt(t, 2026, 12, 15, 10, 0)) {
 		t.Fatalf("next start = %v", events[1].StartAt)
 	}
-	// Next day at 09:50 the next occurrence reminder fires once.
+	// Next day at 09:50 the next occurrence's advance reminder fires once.
 	*nowPtr = mskAt(t, 2026, 12, 15, 9, 50)
 	if err := sched.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	calls = sender.Calls()
-	if len(calls) != 2 || calls[1].eventID != nextID {
+	if len(calls) != 3 || calls[2].eventID != nextID || !calls[2].fireAt.Equal(mskAt(t, 2026, 12, 15, 9, 50)) {
 		t.Fatalf("second reminder calls = %+v", calls)
 	}
 	// No extra occurrences or reminders on another tick.
@@ -343,13 +378,248 @@ func TestRecurringEventReminderFlow(t *testing.T) {
 	if err := sched.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(sender.Calls()) != 2 {
+	if len(sender.Calls()) != 3 {
 		t.Fatalf("duplicate reminder: %+v", sender.Calls())
 	}
+	// Next day's start reminder fires at its start moment too.
+	*nowPtr = mskAt(t, 2026, 12, 15, 10, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls = sender.Calls()
+	if len(calls) != 4 || calls[3].eventID != nextID || !calls[3].fireAt.Equal(mskAt(t, 2026, 12, 15, 10, 0)) {
+		t.Fatalf("next start reminder calls = %+v", calls)
+	}
 	events, _ = st.ListEvents(start, mskAt(t, 2026, 12, 17, 0, 0))
-	if len(events) != 2 {
-		t.Fatalf("duplicate occurrences: %+v", events)
+	if len(events) != 3 {
+		t.Fatalf("occurrences after second start = %+v", events)
+	}
+}
+
+func TestEventNotifiesAtReminderAndStart(t *testing.T) {
+	st := newTestStore(t)
+	now := mskAt(t, 2026, 12, 14, 9, 0)
+	start := mskAt(t, 2026, 12, 14, 10, 0)
+	end := mskAt(t, 2026, 12, 14, 11, 0)
+	ev, err := st.CreateEvent(store.EventInput{Title: "Врач", StartAt: start, EndAt: &end, RemindBeforeMinutes: ptrInt(15)}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An event without a configured reminder stays silent.
+	if _, err := st.CreateEvent(store.EventInput{Title: "Тишина", StartAt: start}, now); err != nil {
+		t.Fatal(err)
+	}
+	sender := &fakeSender{}
+	nowPtr := &now
+	sched := New(st, sender, func() time.Time { return *nowPtr }, discardLogger())
+
+	*nowPtr = mskAt(t, 2026, 12, 14, 9, 45)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := sender.Calls()
+	if len(calls) != 1 || calls[0].eventID != ev.ID || !calls[0].fireAt.Equal(mskAt(t, 2026, 12, 14, 9, 45)) {
+		t.Fatalf("advance reminder calls = %+v", calls)
+	}
+
+	*nowPtr = start
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls = sender.Calls()
+	if len(calls) != 2 || calls[1].eventID != ev.ID || !calls[1].fireAt.Equal(start) {
+		t.Fatalf("start reminder calls = %+v", calls)
+	}
+	// Same tick again: no duplicates.
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Calls()) != 2 {
+		t.Fatalf("duplicate event notifications: %+v", sender.Calls())
+	}
+	// Clearing the reminder rule cancels both scheduled notifications.
+	ev2, err := st.CreateEvent(store.EventInput{Title: "Встреча", StartAt: mskAt(t, 2026, 12, 14, 12, 0), RemindBeforeMinutes: ptrInt(10)}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateEvent(ev2.ID, store.EventPatch{RemindBeforeMinutes: store.OptionalInt{Set: true, Value: nil}}, now); err != nil {
+		t.Fatal(err)
+	}
+	*nowPtr = mskAt(t, 2026, 12, 14, 12, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range sender.Calls() {
+		if c.eventID == ev2.ID {
+			t.Fatalf("notification sent after clearing reminder: %+v", sender.Calls())
+		}
 	}
 }
 
 func ptrInt(v int) *int { return &v }
+
+func TestCriticalDigestDailyAt21(t *testing.T) {
+	st := newTestStore(t)
+	now := mskAt(t, 2026, 12, 14, 10, 0)
+	nowPtr := &now
+	sender := &fakeSender{}
+	sched := New(st, sender, func() time.Time { return *nowPtr }, discardLogger())
+
+	overdueDue := mskAt(t, 2026, 12, 13, 18, 0)
+	todayDue := mskAt(t, 2026, 12, 14, 18, 0)
+	dateOnlyDue := mskAt(t, 2026, 12, 15, 0, 0)
+	overdue, _ := st.CreateTask(store.TaskInput{Title: "Просроченная критичная", DueAt: &overdueDue, Priority: 2}, now)
+	today, _ := st.CreateTask(store.TaskInput{Title: "Сегодня критичная", DueAt: &todayDue, Priority: 2}, now)
+	dateOnly, _ := st.CreateTask(store.TaskInput{Title: "Дедлайн днём", DueAt: &dateOnlyDue, DueDateOnly: true, Priority: 2}, now)
+	noDue, _ := st.CreateTask(store.TaskInput{Title: "Без срока критичная", Priority: 2}, now)
+	if _, err := st.CreateTask(store.TaskInput{Title: "Важная", DueAt: &todayDue, Priority: 1}, now); err != nil {
+		t.Fatal(err)
+	}
+	done, _ := st.CreateTask(store.TaskInput{Title: "Выполненная критичная", DueAt: &todayDue, Priority: 2}, now)
+	if _, err := st.CompleteTask(done.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	*nowPtr = mskAt(t, 2026, 12, 14, 20, 59)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 0 {
+		t.Fatalf("digest sent before 21:00: %+v", sender.Digests())
+	}
+
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	digests := sender.Digests()
+	if len(digests) != 1 {
+		t.Fatalf("digests at 21:00 = %+v", digests)
+	}
+	want := []int64{overdue.ID, today.ID, dateOnly.ID, noDue.ID}
+	if len(digests[0].taskIDs) != len(want) {
+		t.Fatalf("digest ids = %v, want %v", digests[0].taskIDs, want)
+	}
+	for i := range want {
+		if digests[0].taskIDs[i] != want[i] {
+			t.Fatalf("digest ids = %v, want %v", digests[0].taskIDs, want)
+		}
+	}
+
+	// No duplicate later the same day.
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 1)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 1 {
+		t.Fatalf("duplicate digest: %+v", sender.Digests())
+	}
+
+	// Next day before 21:00 nothing; at 21:00 a new digest is sent.
+	*nowPtr = mskAt(t, 2026, 12, 15, 8, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 1 {
+		t.Fatalf("early next-day digest: %+v", sender.Digests())
+	}
+	*nowPtr = mskAt(t, 2026, 12, 15, 21, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 2 {
+		t.Fatalf("next-day digest count = %d, want 2", len(sender.Digests()))
+	}
+}
+
+func TestCriticalDigestRetryAndEmptyDay(t *testing.T) {
+	st := newTestStore(t)
+	now := mskAt(t, 2026, 12, 14, 20, 50)
+	nowPtr := &now
+	sender := &fakeSender{}
+	sched := New(st, sender, func() time.Time { return *nowPtr }, discardLogger())
+
+	due := mskAt(t, 2026, 12, 15, 18, 0)
+	if _, err := st.CreateTask(store.TaskInput{Title: "Критичная", DueAt: &due, Priority: 2}, now); err != nil {
+		t.Fatal(err)
+	}
+	sender.digestFailures = 1
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 0)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 0 {
+		t.Fatalf("failed digest unexpectedly recorded: %+v", sender.Digests())
+	}
+	if day, _ := st.GetMeta(metaCriticalDigestDate); day != "" {
+		t.Fatalf("digest date marked after failure: %q", day)
+	}
+	// Retry is waiting for one minute.
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 0).Add(30 * time.Second)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 0 {
+		t.Fatalf("digest retried too early: %+v", sender.Digests())
+	}
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 1)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 1 {
+		t.Fatalf("digest not sent after retry delay: %+v", sender.Digests())
+	}
+	if day, _ := st.GetMeta(metaCriticalDigestDate); day != "2026-12-14" {
+		t.Fatalf("digest date = %q, want 2026-12-14", day)
+	}
+	// Another tick does not resend on the same day.
+	*nowPtr = mskAt(t, 2026, 12, 14, 21, 2)
+	if err := sched.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Digests()) != 1 {
+		t.Fatalf("duplicate digest after success: %+v", sender.Digests())
+	}
+
+	// Empty day: no message, and a task created after the digest time does not
+	// trigger an immediate late-night digest.
+	st2 := newTestStore(t)
+	now2 := mskAt(t, 2026, 12, 16, 21, 0)
+	sender2 := &fakeSender{}
+	sched2 := New(st2, sender2, func() time.Time { return now2 }, discardLogger())
+	if err := sched2.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender2.Digests()) != 0 {
+		t.Fatalf("empty digest sent: %+v", sender2.Digests())
+	}
+	now2 = mskAt(t, 2026, 12, 16, 21, 5)
+	due2 := mskAt(t, 2026, 12, 17, 18, 0)
+	if _, err := st2.CreateTask(store.TaskInput{Title: "Поздняя критичная", DueAt: &due2, Priority: 2}, now2); err != nil {
+		t.Fatal(err)
+	}
+	now2 = mskAt(t, 2026, 12, 16, 21, 6)
+	if err := sched2.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender2.Digests()) != 0 {
+		t.Fatalf("late-night digest sent after empty day: %+v", sender2.Digests())
+	}
+
+	// Custom digest time.
+	st3 := newTestStore(t)
+	now3 := mskAt(t, 2026, 12, 17, 9, 0)
+	sender3 := &fakeSender{}
+	sched3 := New(st3, sender3, func() time.Time { return now3 }, discardLogger())
+	sched3.SetCriticalDigestMinutes(9 * 60)
+	due3 := mskAt(t, 2026, 12, 17, 18, 0)
+	if _, err := st3.CreateTask(store.TaskInput{Title: "Утренняя критичная", DueAt: &due3, Priority: 2}, now3); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched3.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender3.Digests()) != 1 {
+		t.Fatalf("custom-time digest count = %d, want 1", len(sender3.Digests()))
+	}
+}

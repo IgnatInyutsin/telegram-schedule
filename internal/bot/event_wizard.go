@@ -142,8 +142,8 @@ func (b *Bot) renderEventWizard(w *eventWizard, now time.Time, notice string) (s
 		sb.WriteString("📅 Когда: <i>не выбрано — укажите дату и время</i>\n")
 	}
 	if w.RemindBefore != nil {
-		sb.WriteString("🔔 Напоминание: за ")
-		sb.WriteString(durationMinutesLabel(*w.RemindBefore))
+		sb.WriteString("🔔 Напоминание: ")
+		sb.WriteString(eventReminderRuleLabel(*w.RemindBefore))
 		sb.WriteString("\n")
 	} else {
 		sb.WriteString("🔔 Напоминание: нет\n")
@@ -557,6 +557,30 @@ func (b *Bot) setWizardDate(w *eventWizard, dateLocal time.Time, now time.Time) 
 	return nil
 }
 
+// setWizardAllDayDate switches the wizard to an all-day event on the given
+// date (used when the user explicitly types e.g. "20.12 весь день").
+func (b *Bot) setWizardAllDayDate(w *eventWizard, dateLocal time.Time, now time.Time) error {
+	today := localDateOnly(now, b.loc)
+	dateDay := localDateOnly(dateLocal, b.loc)
+	if dateDay.Before(today) {
+		return fmt.Errorf("дата уже прошла")
+	}
+	oldStart, oldAllDay, oldEnd := w.StartAt, w.AllDay, w.EndAt
+	var newEnd *time.Time
+	if oldStart != nil && oldAllDay && oldEnd != nil {
+		days := int(oldEnd.Sub(*oldStart).Hours()/24 + 0.5)
+		if days > 0 {
+			e := dateDay.AddDate(0, 0, days).UTC()
+			newEnd = &e
+		}
+	}
+	newStart := dateDay.UTC()
+	w.StartAt = &newStart
+	w.AllDay = true
+	w.EndAt = newEnd
+	return nil
+}
+
 func (b *Bot) setWizardTime(w *eventWizard, h, m int, now time.Time) error {
 	if h < 0 || h > 23 || m < 0 || m > 59 {
 		return fmt.Errorf("некорректное время")
@@ -649,7 +673,9 @@ func (b *Bot) handleWizardText(ctx context.Context, chatID int64, text string) (
 		if err == nil {
 			if p.At == nil {
 				err = fmt.Errorf("не понял дату; примеры: «20.12», «завтра 15:00»")
-			} else if p.DateOnly || p.AllDay {
+			} else if p.AllDay {
+				err = b.setWizardAllDayDate(w, localDateOnly(*p.At, b.loc), now)
+			} else if p.DateOnly {
 				err = b.setWizardDate(w, localDateOnly(*p.At, b.loc), now)
 			} else {
 				if verr := validateWizardStart(*p.At, false, now, b.loc); verr != nil {

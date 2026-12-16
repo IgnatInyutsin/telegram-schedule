@@ -10,16 +10,17 @@ import (
 )
 
 type Config struct {
-	TelegramToken       string
-	TelegramBaseURL     string // optional Bot API base override (tests/dev)
-	TelegramChatID      int64  // 0 means: bind to the first chat that sends /start
-	MCPToken            string
-	ListenAddr          string
-	DBPath              string
-	Timezone            string
-	Location            *time.Location
-	TickInterval        time.Duration
-	OpenCodeServiceFile string // optional override for ~/.local/state/opencode/service.json
+	TelegramToken         string
+	TelegramBaseURL       string // optional Bot API base override (tests/dev)
+	TelegramChatID        int64  // 0 means: bind to the first chat that sends /start
+	MCPToken              string
+	ListenAddr            string
+	DBPath                string
+	Timezone              string
+	Location              *time.Location
+	TickInterval          time.Duration
+	CriticalDigestMinutes int    // local time of day for critical tasks digest (default 21:00)
+	OpenCodeServiceFile   string // optional override for ~/.local/state/opencode/service.json
 }
 
 // Load reads configuration from the environment.
@@ -80,6 +81,20 @@ func LoadFrom(getenv func(string) string) (*Config, error) {
 			return nil, fmt.Errorf("TICK_INTERVAL must be positive")
 		}
 		c.TickInterval = d
+	}
+
+	c.CriticalDigestMinutes = 21 * 60
+	if raw := strings.TrimSpace(getenv("CRITICAL_DIGEST_TIME")); raw != "" {
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("CRITICAL_DIGEST_TIME must be HH:MM")
+		}
+		h, errH := strconv.Atoi(parts[0])
+		m, errM := strconv.Atoi(parts[1])
+		if errH != nil || errM != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+			return nil, fmt.Errorf("CRITICAL_DIGEST_TIME must be HH:MM")
+		}
+		c.CriticalDigestMinutes = h*60 + m
 	}
 	return c, nil
 }

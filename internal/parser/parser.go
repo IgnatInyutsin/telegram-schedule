@@ -124,8 +124,11 @@ func parseAllDayRange(s string, today time.Time, loc *time.Location) (start, end
 		return time.Time{}, time.Time{}, "", false, fmt.Errorf("некорректная дата: %02d.%02d", sd, smo)
 	}
 	if !sYearSpecified && sdDate.Before(today) {
-		sy++
-		sdDate, _ = validDate(sy, smo, sd, loc)
+		nd, ny, ok := nextValidDate(sy, smo, sd, loc)
+		if !ok {
+			return time.Time{}, time.Time{}, "", false, fmt.Errorf("некорректная дата: %02d.%02d", sd, smo)
+		}
+		sdDate, sy = nd, ny
 	}
 	ey := sy
 	eYearSpecified := sm[6] != ""
@@ -140,8 +143,11 @@ func parseAllDayRange(s string, today time.Time, loc *time.Location) (start, end
 		if !sYearSpecified && emo == smo {
 			return time.Time{}, time.Time{}, "", false, fmt.Errorf("дата окончания раньше даты начала: %02d.%02d", ed, emo)
 		}
-		ey++
-		edDate, _ = validDate(ey, emo, ed, loc)
+		nd, ny, ok := nextValidDate(ey, emo, ed, loc)
+		if !ok {
+			return time.Time{}, time.Time{}, "", false, fmt.Errorf("некорректная дата: %02d.%02d", ed, emo)
+		}
+		edDate, ey = nd, ny
 	}
 	if edDate.Before(sdDate) {
 		return time.Time{}, time.Time{}, "", false, fmt.Errorf("дата окончания раньше даты начала: %02d.%02d", ed, emo)
@@ -192,6 +198,28 @@ func validDate(y, mo, d int, loc *time.Location) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+func nextValidDate(y, mo, d int, loc *time.Location) (time.Time, int, bool) {
+	for i := 1; i <= 8; i++ {
+		if t, ok := validDate(y+i, mo, d, loc); ok {
+			return t, y + i, true
+		}
+	}
+	return time.Time{}, 0, false
+}
+
+func addMonthsClamp(t time.Time, months int, loc *time.Location) time.Time {
+	lt := t.In(loc)
+	total := lt.Year()*12 + int(lt.Month()) - 1 + months
+	ny := total / 12
+	nm := total%12 + 1
+	last := time.Date(ny, time.Month(nm)+1, 0, 0, 0, 0, 0, loc).Day()
+	d := lt.Day()
+	if d > last {
+		d = last
+	}
+	return time.Date(ny, time.Month(nm), d, lt.Hour(), lt.Minute(), lt.Second(), 0, loc).UTC()
 }
 
 func addDurationFrom(start time.Time, minutes, days int, loc *time.Location) time.Time {
@@ -307,7 +335,7 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 		case strings.HasPrefix(unit, "недел"):
 			at = nowLocal.AddDate(0, 0, 7*n).UTC()
 		case strings.HasPrefix(unit, "месяц"):
-			at = nowLocal.AddDate(0, n, 0).UTC()
+			at = addMonthsClamp(nowLocal, n, loc)
 		default:
 			return Result{}, fmt.Errorf("не понял срок: %s", sm[2])
 		}
@@ -457,9 +485,12 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 					end = atLocal(baseDate, eh, emin, loc)
 				}
 				if !isWeekday && !yearSpecified && !at.After(now) {
-					nextYear := time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc)
-					at = atLocal(nextYear, sh, smin, loc)
-					end = atLocal(nextYear, eh, emin, loc)
+					nd, _, ok := nextValidDate(baseDate.Year(), int(baseDate.Month()), baseDate.Day(), loc)
+					if !ok {
+						return Result{}, fmt.Errorf("некорректная дата: %s", strings.TrimSpace(s))
+					}
+					at = atLocal(nd, sh, smin, loc)
+					end = atLocal(nd, eh, emin, loc)
 				}
 				if !end.After(at) {
 					return Result{}, fmt.Errorf("время окончания должно быть позже начала")
@@ -481,8 +512,12 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 						at = atLocal(baseDate, h, m, loc)
 					}
 					if !isWeekday && !yearSpecified && !at.After(now) {
-						// No year given and the moment is already past: next year.
-						at = atLocal(time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc), h, m, loc)
+						// No year given and the moment is already past: next valid year.
+						nd, _, ok := nextValidDate(baseDate.Year(), int(baseDate.Month()), baseDate.Day(), loc)
+						if !ok {
+							return Result{}, fmt.Errorf("некорректная дата: %s", strings.TrimSpace(s))
+						}
+						at = atLocal(nd, h, m, loc)
 					}
 					res.At = &at
 					res.DateOnly = false
@@ -496,7 +531,11 @@ func Parse(input string, now time.Time, loc *time.Location) (Result, error) {
 		if res.At == nil {
 			at := baseDate.UTC()
 			if !isWeekday && !yearSpecified && baseDate.Before(today) {
-				at = time.Date(baseDate.Year()+1, baseDate.Month(), baseDate.Day(), 0, 0, 0, 0, loc).UTC()
+				nd, _, ok := nextValidDate(baseDate.Year(), int(baseDate.Month()), baseDate.Day(), loc)
+				if !ok {
+					return Result{}, fmt.Errorf("некорректная дата: %s", strings.TrimSpace(s))
+				}
+				at = nd.UTC()
 			}
 			res.At = &at
 			res.DateOnly = true

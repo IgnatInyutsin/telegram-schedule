@@ -105,6 +105,13 @@ func formatDurationPretty(minutes int) string {
 	return strings.Join(parts, " ")
 }
 
+func eventReminderRuleLabel(mins int) string {
+	if mins == 0 {
+		return "в момент начала"
+	}
+	return "за " + durationMinutesLabel(mins) + " и в начале"
+}
+
 func eventDurationMinutes(e *store.Event) int {
 	if e == nil || e.AllDay || e.EndAt == nil {
 		return 0
@@ -195,7 +202,7 @@ func eventLine(e *store.Event, loc *time.Location) string {
 		badges = append(badges, "⏱ "+formatDurationPretty(mins))
 	}
 	if e.RemindBeforeMinutes != nil {
-		badges = append(badges, "🔔 за "+durationMinutesLabel(*e.RemindBeforeMinutes))
+		badges = append(badges, "🔔 "+eventReminderRuleLabel(*e.RemindBeforeMinutes))
 	}
 	if e.Repeat != "" {
 		badges = append(badges, "🔁 "+repeatLabel(e.Repeat))
@@ -226,7 +233,7 @@ func eventLineHTML(e *store.Event, loc *time.Location, creator string) string {
 		}
 	}
 	if e.RemindBeforeMinutes != nil {
-		badges = append(badges, "🔔 за "+durationMinutesLabel(*e.RemindBeforeMinutes))
+		badges = append(badges, "🔔 "+eventReminderRuleLabel(*e.RemindBeforeMinutes))
 	}
 	if e.Repeat != "" {
 		badges = append(badges, "🔁 "+repeatLabel(e.Repeat))
@@ -276,8 +283,8 @@ func eventCardHTML(e *store.Event, creator string, loc *time.Location) string {
 	sb.WriteString(escHTML(notes))
 	sb.WriteString("\n")
 	if e.RemindBeforeMinutes != nil {
-		sb.WriteString("🔔 Напоминание: за ")
-		sb.WriteString(durationMinutesLabel(*e.RemindBeforeMinutes))
+		sb.WriteString("🔔 Напоминание: ")
+		sb.WriteString(eventReminderRuleLabel(*e.RemindBeforeMinutes))
 		sb.WriteString("\n")
 	} else {
 		sb.WriteString("🔔 Напоминание: нет\n")

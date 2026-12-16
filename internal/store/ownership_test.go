@@ -102,8 +102,9 @@ func TestOwnershipInheritanceAndSnoozeSync(t *testing.T) {
 	if err != nil || nextRem == nil || nextRem.Owner != "agent:oc:ses_a" || nextRem.OwnerLabel != "Сессия А" {
 		t.Fatalf("next reminder = %+v, %v", nextRem, err)
 	}
-	// The next occurrence is due one day later; the snoozed remind_at (17:30) also shifts by one day.
-	wantNextRemind := snoozedUntil.AddDate(0, 0, 1)
+	// Snoozing the current firing must not change the reminder's rule for the
+	// next occurrence: it stays one hour before the 18:00 deadline.
+	wantNextRemind := remind.AddDate(0, 0, 1)
 	if !nextRem.FireAt.Equal(wantNextRemind) {
 		t.Fatalf("next reminder fire = %v, want %v", nextRem.FireAt, wantNextRemind)
 	}

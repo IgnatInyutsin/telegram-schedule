@@ -389,14 +389,14 @@ func TestEventLifecycleAndReminderReconciliation(t *testing.T) {
 		t.Fatalf("reminder status = %s", rem3.Status)
 	}
 
-	// Setting it again creates a fresh pending reminder.
+	// Setting it again creates fresh pending reminders: advance + at start.
 	setAgain := ptrInt(10)
 	if _, err := st.UpdateEvent(ev.ID, EventPatch{RemindBeforeMinutes: OptionalInt{Set: true, Value: setAgain}}, now); err != nil {
 		t.Fatal(err)
 	}
 	due, _ := st.DueReminders(newStart)
-	if len(due) != 1 || !due[0].FireAt.Equal(newStart.Add(-10*time.Minute)) {
-		t.Fatalf("new event reminder = %+v", due)
+	if len(due) != 2 || !due[0].FireAt.Equal(newStart.Add(-10*time.Minute)) || !due[1].FireAt.Equal(newStart) {
+		t.Fatalf("new event reminders = %+v", due)
 	}
 
 	// Cancel cancels the reminder and prevents further updates.

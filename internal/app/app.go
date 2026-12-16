@@ -47,6 +47,9 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		Resolver:    titleResolver,
 	})
 	sched := scheduler.New(st, b, time.Now, logger)
+	if cfg.CriticalDigestMinutes > 0 {
+		sched.SetCriticalDigestMinutes(cfg.CriticalDigestMinutes)
+	}
 	mcpSrv := mcpserver.New(st, cfg.MCPToken, titleResolver, time.Now, logger)
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)

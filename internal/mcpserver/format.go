@@ -152,6 +152,8 @@ type ReminderView struct {
 	Status     string `json:"status"`
 	TaskID     *int64 `json:"task_id,omitempty"`
 	EventID    *int64 `json:"event_id,omitempty"`
+	EventStart bool   `json:"event_start,omitempty"`
+	TaskDue    bool   `json:"task_due,omitempty"`
 	Attempts   int    `json:"attempts"`
 	OwnerType  string `json:"owner_type"`
 	OwnerLabel string `json:"owner_label,omitempty"`
@@ -171,6 +173,8 @@ func reminderView(r *store.Reminder, loc *time.Location, c caller) *ReminderView
 		Status:     r.Status,
 		TaskID:     r.TaskID,
 		EventID:    r.EventID,
+		EventStart: r.EventStart,
+		TaskDue:    r.TaskDue,
 		Attempts:   r.Attempts,
 		OwnerType:  ownerType,
 		OwnerLabel: ownerLabel,

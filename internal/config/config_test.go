@@ -28,6 +28,9 @@ func TestLoadFromDefaultsAndExplicitValues(t *testing.T) {
 	if c.TickInterval != 5*time.Second {
 		t.Fatalf("tick = %v", c.TickInterval)
 	}
+	if c.CriticalDigestMinutes != 21*60 {
+		t.Fatalf("critical digest minutes = %d, want 21:00", c.CriticalDigestMinutes)
+	}
 	if c.TelegramChatID != 0 {
 		t.Fatalf("chat id = %d", c.TelegramChatID)
 	}
@@ -40,11 +43,12 @@ func TestLoadFromDefaultsAndExplicitValues(t *testing.T) {
 	env["DB_PATH"] = "/tmp/x.db"
 	env["TZ"] = "UTC"
 	env["TICK_INTERVAL"] = "1s"
+	env["CRITICAL_DIGEST_TIME"] = "07:30"
 	c, err = LoadFrom(envMap(env))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.TelegramChatID != 280381658 || c.ListenAddr != "127.0.0.1:9999" || c.DBPath != "/tmp/x.db" || c.Timezone != "UTC" || c.TickInterval != time.Second {
+	if c.TelegramChatID != 280381658 || c.ListenAddr != "127.0.0.1:9999" || c.DBPath != "/tmp/x.db" || c.Timezone != "UTC" || c.TickInterval != time.Second || c.CriticalDigestMinutes != 7*60+30 {
 		t.Fatalf("cfg = %+v", c)
 	}
 }
@@ -61,6 +65,9 @@ func TestLoadFromErrors(t *testing.T) {
 		{"bad tz", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "TZ": "Mars/Olympus"}, "timezone"},
 		{"bad interval", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "TICK_INTERVAL": "soon"}, "TICK_INTERVAL"},
 		{"negative interval", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "TICK_INTERVAL": "-1s"}, "positive"},
+		{"bad digest time format", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "CRITICAL_DIGEST_TIME": "21"}, "CRITICAL_DIGEST_TIME"},
+		{"bad digest hour", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "CRITICAL_DIGEST_TIME": "25:00"}, "CRITICAL_DIGEST_TIME"},
+		{"bad digest minute", map[string]string{"TELEGRAM_BOT_TOKEN": "x", "MCP_TOKEN": "y", "CRITICAL_DIGEST_TIME": "21:60"}, "CRITICAL_DIGEST_TIME"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

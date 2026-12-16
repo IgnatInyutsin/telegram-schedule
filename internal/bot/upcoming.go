@@ -115,6 +115,9 @@ func (b *Bot) buildUpcomingView(ctx context.Context, page int) (string, *telegra
 		return "", nil, err
 	}
 	for _, r := range overdueReminders {
+		if b.isHiddenAutoReminder(r) {
+			continue
+		}
 		items = append(items, upcomingItem{kind: "r", id: r.ID, group: "overdue", order: 2, sortTime: r.FireAt, reminder: r, linked: b.reminderLinkedTitle(r), creator: labelFor(r.Owner, r.OwnerLabel)})
 	}
 
@@ -124,6 +127,11 @@ func (b *Bot) buildUpcomingView(ctx context.Context, page int) (string, *telegra
 	}
 	for _, e := range events {
 		lt := e.StartAt.In(b.loc)
+		// Ongoing multi-day events are grouped under today rather than their
+		// original start date outside the displayed window.
+		if e.StartAt.Before(from) {
+			lt = today
+		}
 		day := time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, b.loc)
 		items = append(items, upcomingItem{kind: "e", id: e.ID, group: day.Format("2006-01-02"), day: day, order: 0, sortTime: e.StartAt, event: e, creator: labelFor(e.Owner, e.OwnerLabel)})
 	}
@@ -143,6 +151,11 @@ func (b *Bot) buildUpcomingView(ctx context.Context, page int) (string, *telegra
 		return "", nil, err
 	}
 	for _, r := range reminders {
+		// The automatic reminder at event start is delivered but not duplicated
+		// in the list next to the event itself.
+		if b.isHiddenAutoReminder(r) {
+			continue
+		}
 		lt := r.FireAt.In(b.loc)
 		day := time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, b.loc)
 		items = append(items, upcomingItem{kind: "r", id: r.ID, group: day.Format("2006-01-02"), day: day, order: 2, sortTime: r.FireAt, reminder: r, linked: b.reminderLinkedTitle(r), creator: labelFor(r.Owner, r.OwnerLabel)})

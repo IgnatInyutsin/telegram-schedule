@@ -134,7 +134,11 @@ func RenderReminderWithCreator(rem *store.Reminder, task *store.Task, event *sto
 			title = task.Title
 		}
 		var b strings.Builder
-		b.WriteString("⏰ <b>Напоминание</b>\n")
+		if rem.TaskDue {
+			b.WriteString("🔴 <b>Критическая задача — срок!</b>\n")
+		} else {
+			b.WriteString("⏰ <b>Напоминание</b>\n")
+		}
 		b.WriteString("📝 <b>")
 		b.WriteString(escHTML(title))
 		b.WriteString("</b>")
@@ -161,8 +165,13 @@ func RenderReminderWithCreator(rem *store.Reminder, task *store.Task, event *sto
 		if event != nil {
 			title = event.Title
 		}
+		atStart := event != nil && rem.FireAt.Equal(event.StartAt)
 		var b strings.Builder
-		b.WriteString("🔔 <b>Событие: ")
+		if atStart {
+			b.WriteString("🔔 <b>Событие начинается: ")
+		} else {
+			b.WriteString("🔔 <b>Событие: ")
+		}
 		b.WriteString(escHTML(title))
 		b.WriteString("</b>")
 		if event != nil {
@@ -173,7 +182,11 @@ func RenderReminderWithCreator(rem *store.Reminder, task *store.Task, event *sto
 				b.WriteString(escHTML(truncate(event.Notes, 300)))
 			}
 		}
-		b.WriteString("\n🕒 Напоминание: ")
+		if atStart {
+			b.WriteString("\n🕒 Начало: ")
+		} else {
+			b.WriteString("\n🕒 Напоминание: ")
+		}
 		b.WriteString(escHTML(prettyDateTime(rem.FireAt, loc, true)))
 		text = b.String()
 		markup = &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{

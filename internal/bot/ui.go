@@ -132,6 +132,28 @@ func originForTodoPage(page int) string {
 	return fmt.Sprintf("todo_p%d", page)
 }
 
+// todayPageFromOrigin parses Today view origins: "today" (page 1) and
+// "today_p<N>" (page N).
+func todayPageFromOrigin(origin string) (int, bool) {
+	if origin == "today" {
+		return 1, true
+	}
+	if strings.HasPrefix(origin, "today_p") {
+		n, err := strconv.Atoi(strings.TrimPrefix(origin, "today_p"))
+		if err == nil && n >= 1 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func originForTodayPage(page int) string {
+	if page <= 1 {
+		return "today"
+	}
+	return fmt.Sprintf("today_p%d", page)
+}
+
 func taskAgendaLine(t *store.Task, loc *time.Location) string {
 	s := t.Title
 	if d := taskDeadline(t, loc); d != "" {
@@ -206,13 +228,16 @@ type listEntry struct {
 	quickDone bool
 }
 
-func keyboardForEntries(entries []listEntry, origin string) *telegram.InlineKeyboardMarkup {
+func keyboardForEntries(entries []listEntry, origin string, startNum int) *telegram.InlineKeyboardMarkup {
 	if len(entries) == 0 {
 		return nil
 	}
+	if startNum < 1 {
+		startNum = 1
+	}
 	rows := make([][]telegram.InlineKeyboardButton, 0, len(entries))
 	for i, e := range entries {
-		n := i + 1
+		n := startNum + i
 		switch e.kind {
 		case "t":
 			row := []telegram.InlineKeyboardButton{
@@ -230,6 +255,9 @@ func keyboardForEntries(entries []listEntry, origin string) *telegram.InlineKeyb
 }
 
 func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegram.InlineKeyboardMarkup, error) {
+	if page, ok := todayPageFromOrigin(origin); ok {
+		return b.buildTodayView(ctx, page)
+	}
 	if page, ok := todoPageFromOrigin(origin); ok {
 		return b.buildTodoView(ctx, page)
 	}
@@ -239,109 +267,111 @@ func (b *Bot) buildListView(ctx context.Context, origin string) (string, *telegr
 	if view, page, ok := eventOriginParse(origin); ok {
 		return b.buildEventsView(ctx, view, page)
 	}
+	return "", nil, fmt.Errorf("unknown view origin %q", origin)
+}
+
+type todayItem struct {
+	section string
+	kind    string
+	id      int64
+	text    string
+}
+
+// buildTodayView renders today's agenda in plain text with the same sections
+// as Upcoming and pagination when there are more than viewLimit entries.
+func (b *Bot) buildTodayView(ctx context.Context, page int) (string, *telegram.InlineKeyboardMarkup, error) {
 	now := b.now()
 	labelFor := b.labelFor(ctx)
-	switch origin {
-	case "today", "week":
-		var ag *store.Agenda
-		var err error
-		if origin == "today" {
-			ag, err = b.st.Today(now)
-		} else {
-			ag, err = b.st.Upcoming(now, 7)
-		}
-		if err != nil {
-			return "", nil, err
-		}
-		var header, emptyMsg string
-		if origin == "today" {
-			header = "📅 Сегодня, " + formatDate(now, b.loc) + " (" + weekdayShort(now, b.loc) + ")"
-			emptyMsg = "На сегодня ничего нет."
-		} else {
-			lastDay := ag.To.In(b.loc).AddDate(0, 0, -1)
-			header = fmt.Sprintf("🗓 Ближайшие 7 дней (%s–%s)", ag.From.In(b.loc).Format("02.01"), lastDay.Format("02.01"))
-			emptyMsg = "На ближайшие 7 дней ничего нет."
-		}
-		total := len(ag.Overdue) + len(ag.Events) + len(ag.Tasks) + len(ag.Reminders)
-		var sb strings.Builder
-		sb.WriteString(header)
-		if total == 0 {
-			sb.WriteString("\n\n")
-			sb.WriteString(emptyMsg)
-			return sb.String(), nil, nil
-		}
-		var entries []listEntry
-		remaining := viewLimit
-		nextNum := 1
-		addSection := func(title string) {
-			if remaining > 0 {
-				sb.WriteString("\n\n")
-				sb.WriteString(title)
-			}
-		}
-		if len(ag.Overdue) > 0 && remaining > 0 {
-			addSection("⚠️ Просрочено:")
-			for _, t := range ag.Overdue {
-				if remaining == 0 {
-					break
-				}
-				line := fmt.Sprintf("%d. %s%s", nextNum, taskAgendaLine(t, b.loc), creatorMark(labelFor(t.Owner, t.OwnerLabel)))
-				sb.WriteString("\n")
-				sb.WriteString(line)
-				entries = append(entries, listEntry{kind: "t", id: t.ID, quickDone: true})
-				nextNum++
-				remaining--
-			}
-		}
-		if len(ag.Events) > 0 && remaining > 0 {
-			addSection("🗓 События:")
-			for _, e := range ag.Events {
-				if remaining == 0 {
-					break
-				}
-				line := fmt.Sprintf("%d. %s%s", nextNum, eventLine(e, b.loc), creatorMark(labelFor(e.Owner, e.OwnerLabel)))
-				sb.WriteString("\n")
-				sb.WriteString(line)
-				entries = append(entries, listEntry{kind: "e", id: e.ID})
-				nextNum++
-				remaining--
-			}
-		}
-		if len(ag.Tasks) > 0 && remaining > 0 {
-			addSection("✅ Задачи:")
-			for _, t := range ag.Tasks {
-				if remaining == 0 {
-					break
-				}
-				line := fmt.Sprintf("%d. %s%s", nextNum, taskAgendaLine(t, b.loc), creatorMark(labelFor(t.Owner, t.OwnerLabel)))
-				sb.WriteString("\n")
-				sb.WriteString(line)
-				entries = append(entries, listEntry{kind: "t", id: t.ID, quickDone: true})
-				nextNum++
-				remaining--
-			}
-		}
-		if len(ag.Reminders) > 0 && remaining > 0 {
-			addSection("⏰ Напоминания:")
-			for _, r := range ag.Reminders {
-				if remaining == 0 {
-					break
-				}
-				linked := b.reminderLinkedTitle(r)
-				line := fmt.Sprintf("%d. %s%s", nextNum, reminderLinePlain(r, linked, b.loc), creatorMark(labelFor(r.Owner, r.OwnerLabel)))
-				sb.WriteString("\n")
-				sb.WriteString(line)
-				entries = append(entries, listEntry{kind: "r", id: r.ID})
-				nextNum++
-				remaining--
-			}
-		}
-		if total > viewLimit {
-			fmt.Fprintf(&sb, "\n\n…и ещё %d (показаны первые %d)", total-viewLimit, viewLimit)
-		}
-		return truncate(sb.String(), 3900), keyboardForEntries(entries, origin), nil
+	ag, err := b.st.Today(now)
+	if err != nil {
+		return "", nil, err
 	}
-	return "", nil, fmt.Errorf("unknown view origin %q", origin)
+	// Today shows every pending reminder, including reminders attached to
+	// tasks and events (same as Upcoming).
+	ag.Reminders, err = b.st.ListPendingRemindersBetween(ag.From, ag.To)
+	if err != nil {
+		return "", nil, err
+	}
+	header := "📅 Сегодня, " + formatDate(now, b.loc) + " (" + weekdayShort(now, b.loc) + ")"
+	items := make([]todayItem, 0)
+	for _, t := range ag.Overdue {
+		items = append(items, todayItem{
+			section: "⚠️ Просрочено:", kind: "t", id: t.ID,
+			text: taskAgendaLine(t, b.loc) + creatorMark(labelFor(t.Owner, t.OwnerLabel)),
+		})
+	}
+	for _, e := range ag.Events {
+		items = append(items, todayItem{
+			section: "🗓 События:", kind: "e", id: e.ID,
+			text: eventLine(e, b.loc) + creatorMark(labelFor(e.Owner, e.OwnerLabel)),
+		})
+	}
+	for _, t := range ag.Tasks {
+		items = append(items, todayItem{
+			section: "✅ Задачи:", kind: "t", id: t.ID,
+			text: taskAgendaLine(t, b.loc) + creatorMark(labelFor(t.Owner, t.OwnerLabel)),
+		})
+	}
+	for _, r := range ag.Reminders {
+		if b.isHiddenAutoReminder(r) {
+			continue
+		}
+		linked := b.reminderLinkedTitle(r)
+		items = append(items, todayItem{
+			section: "⏰ Напоминания:", kind: "r", id: r.ID,
+			text: reminderLinePlain(r, linked, b.loc) + creatorMark(labelFor(r.Owner, r.OwnerLabel)),
+		})
+	}
+	total := len(items)
+	if total == 0 {
+		return header + "\n\nНа сегодня ничего нет.", nil, nil
+	}
+	totalPages := (total + viewLimit - 1) / viewLimit
+	if page < 1 {
+		page = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * viewLimit
+	end := start + viewLimit
+	if end > total {
+		end = total
+	}
+	origin := originForTodayPage(page)
+
+	var sb strings.Builder
+	sb.WriteString(header)
+	if totalPages > 1 {
+		fmt.Fprintf(&sb, " · страница %d из %d (всего %d)", page, totalPages, total)
+	}
+	entries := make([]listEntry, 0, end-start)
+	prevSection := ""
+	for i := start; i < end; i++ {
+		it := items[i]
+		if it.section != prevSection {
+			sb.WriteString("\n\n")
+			sb.WriteString(it.section)
+			prevSection = it.section
+		}
+		sb.WriteString("\n")
+		fmt.Fprintf(&sb, "%d. %s", i+1, it.text)
+		entries = append(entries, listEntry{kind: it.kind, id: it.id, quickDone: it.kind == "t"})
+	}
+	markup := keyboardForEntries(entries, origin, start+1)
+	if totalPages > 1 && markup != nil {
+		var navRow []telegram.InlineKeyboardButton
+		if page > 1 {
+			navRow = append(navRow, btn("⬅️ Назад", "nav:"+originForTodayPage(page-1)))
+		}
+		if page < totalPages {
+			navRow = append(navRow, btn("Вперёд ➡️", "nav:"+originForTodayPage(page+1)))
+		}
+		if len(navRow) > 0 {
+			markup.InlineKeyboard = append(markup.InlineKeyboard, navRow)
+		}
+	}
+	return truncate(sb.String(), 3900), markup, nil
 }
 
 func todoDayOf(t *store.Task, loc *time.Location) (time.Time, bool) {
@@ -535,6 +565,9 @@ func (b *Bot) buildEventsView(ctx context.Context, view string, page int) (strin
 	for i := start; i < end; i++ {
 		e := events[i]
 		lt := e.StartAt.In(b.loc)
+		if e.StartAt.Before(from) {
+			lt = today
+		}
 		day := time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, b.loc)
 		key := day.Format("2006-01-02")
 		if key != prevKey {

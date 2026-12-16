@@ -8,6 +8,13 @@ import (
 	"github.com/ignat/telegram-schedule/internal/store"
 )
 
+// isHiddenAutoReminder reports whether r is an internal automatic reminder
+// (event start or critical task deadline) that is delivered but not listed as
+// a separate reminder item next to the event/task itself.
+func (b *Bot) isHiddenAutoReminder(r *store.Reminder) bool {
+	return r != nil && (r.EventStart || r.TaskDue)
+}
+
 func (b *Bot) reminderLinkedTitle(r *store.Reminder) string {
 	if r == nil {
 		return ""
@@ -51,7 +58,7 @@ func reminderCardHTML(r *store.Reminder, creator, linkedTitle string, loc *time.
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "⏰ <b>Напоминание #%d</b>\n", r.ID)
 	sb.WriteString("📝 <b>")
-	sb.WriteString(escHTML(r.Text))
+	sb.WriteString(escHTML(reminderDisplayText(r, linkedTitle)))
 	sb.WriteString("</b>\n")
 	sb.WriteString("📅 Когда: ")
 	sb.WriteString(escHTML(prettyDateTime(r.FireAt, loc, true)))

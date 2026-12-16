@@ -25,7 +25,9 @@ func (s *Server) registerTools() {
 		Name: "add_task",
 		Description: "Create a todo item owned by the calling agent. 'due_at' is an optional deadline: YYYY-MM-DD means end of that day in Europe/Moscow, " +
 			"a datetime can be ISO 8601 with offset or local Moscow time. 'remind_at' optionally schedules a Telegram reminder " +
-			"(must be in the future). 'repeat' (daily, weekly, monthly, yearly) requires due_at and creates the next occurrence " +
+			"(must be in the future). Critical tasks (priority=2) with a timed due_at automatically get a Telegram reminder at the deadline " +
+			"(in addition to remind_at), and all open critical tasks are included in the daily end-of-day digest. " +
+			"'repeat' (daily, weekly, monthly, yearly) requires due_at and creates the next occurrence " +
 			"when the task is completed. Only the creating agent or the user in Telegram can change the task later.",
 	}, s.addTask)
 
@@ -34,7 +36,8 @@ func (s *Server) registerTools() {
 		Description: "Create a calendar event owned by the calling agent. 'start_at' is ISO 8601 with offset or local Moscow time; a date-only start_at " +
 			"(YYYY-MM-DD) creates an all-day event. Use either 'end_at' (optional, exclusive; date-only for multi-day all-day events) or " +
 			"'duration_minutes' (timed events only) to set the end. Start must not be in the past (today's all-day events are allowed). " +
-			"'remind_before_minutes' schedules a Telegram reminder N minutes before start. 'repeat' can be daily, weekly, monthly or yearly. " +
+			"'remind_before_minutes' schedules Telegram reminders both N minutes before start and at the start moment (N=0 means at start only); " +
+			"without it the event sends no notifications. 'repeat' can be daily, weekly, monthly or yearly. " +
 			"Only the creating agent or the user in Telegram can change the event later.",
 	}, s.addEvent)
 
@@ -69,7 +72,8 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "update_task",
 		Description: "Update fields of a task owned by the calling agent; only provided fields change. Use clear_due or clear_remind to remove the " +
-			"deadline or reminder. To mark a task done use complete_task instead of status. Changing tasks of the user or other agents is forbidden.",
+			"deadline or reminder. Critical tasks (priority=2) with a timed due_at automatically get a deadline reminder; lowering priority or " +
+			"closing the task cancels it. To mark a task done use complete_task instead of status. Changing tasks of the user or other agents is forbidden.",
 	}, s.updateTask)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
@@ -80,7 +84,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "update_event",
 		Description: "Update fields of an event owned by the calling agent; only provided fields change. Use clear_end to remove the end time and " +
-			"clear_remind to remove the reminder. 'remind_before_minutes' sets a new reminder N minutes before start. 'repeat' changes the repeat rule " +
+			"clear_remind to remove the reminder. 'remind_before_minutes' sets a new reminder N minutes before start; events with a reminder are also notified at the start moment (N=0 means at start only). 'repeat' changes the repeat rule " +
 			"(empty string disables). A date-only start_at makes the event all-day, a datetime makes it timed. Changing events of the user or other agents is forbidden.",
 	}, s.updateEvent)
 
@@ -189,7 +193,7 @@ type addTaskInput struct {
 	Notes    string `json:"notes,omitempty" jsonschema:"optional details"`
 	DueAt    string `json:"due_at,omitempty" jsonschema:"optional deadline: date YYYY-MM-DD (end of day in Europe/Moscow) or datetime (ISO 8601 with offset or local Moscow time)"`
 	RemindAt string `json:"remind_at,omitempty" jsonschema:"optional future Telegram reminder time (datetime, ISO 8601 with offset or local Moscow time)"`
-	Priority int    `json:"priority,omitempty" jsonschema:"optional priority: 0 normal, 1 important, 2 critical"`
+	Priority int    `json:"priority,omitempty" jsonschema:"optional priority: 0 normal, 1 important, 2 critical (critical tasks with timed due_at get an automatic deadline reminder and appear in the daily digest)"`
 	Repeat   string `json:"repeat,omitempty" jsonschema:"optional repetition after completion: daily, weekly, monthly or yearly; requires due_at"`
 }
 
@@ -241,7 +245,7 @@ type addEventInput struct {
 	EndAt               string `json:"end_at,omitempty" jsonschema:"optional exclusive end (ISO 8601 / local time / date for all-day events); exclusive with duration_minutes"`
 	DurationMinutes     *int   `json:"duration_minutes,omitempty" jsonschema:"optional duration in minutes for timed events (alternative to end_at); exclusive with end_at"`
 	AllDay              bool   `json:"all_day,omitempty" jsonschema:"true for an all-day event; implied when start_at is date-only"`
-	RemindBeforeMinutes *int   `json:"remind_before_minutes,omitempty" jsonschema:"optional Telegram reminder N minutes before start"`
+	RemindBeforeMinutes *int   `json:"remind_before_minutes,omitempty" jsonschema:"optional Telegram reminder N minutes before start; when set, the event is also notified at the start moment"`
 	Repeat              string `json:"repeat,omitempty" jsonschema:"optional repeat: daily, weekly, monthly or yearly"`
 }
 
@@ -590,7 +594,7 @@ type updateTaskInput struct {
 	ClearDue    bool    `json:"clear_due,omitempty" jsonschema:"remove the deadline"`
 	RemindAt    *string `json:"remind_at,omitempty" jsonschema:"new future reminder time (datetime, ISO 8601 / local Moscow time)"`
 	ClearRemind bool    `json:"clear_remind,omitempty" jsonschema:"remove the reminder"`
-	Priority    *int    `json:"priority,omitempty" jsonschema:"priority: 0 normal, 1 important, 2 critical"`
+	Priority    *int    `json:"priority,omitempty" jsonschema:"priority: 0 normal, 1 important, 2 critical (automatically reminded at timed due_at and included in daily digest)"`
 	Repeat      *string `json:"repeat,omitempty" jsonschema:"repeat rule: empty string disables, or daily, weekly, monthly, yearly"`
 	Status      *string `json:"status,omitempty" jsonschema:"open or cancelled (to complete use complete_task)"`
 }
@@ -696,7 +700,7 @@ type updateEventInput struct {
 	DurationMinutes     *int    `json:"duration_minutes,omitempty" jsonschema:"set end as start + duration in minutes (timed events only); exclusive with end_at/clear_end"`
 	ClearEnd            bool    `json:"clear_end,omitempty" jsonschema:"remove the end time"`
 	AllDay              *bool   `json:"all_day,omitempty" jsonschema:"true for an all-day event, false for a timed event"`
-	RemindBeforeMinutes *int    `json:"remind_before_minutes,omitempty" jsonschema:"new reminder N minutes before start (0..527040)"`
+	RemindBeforeMinutes *int    `json:"remind_before_minutes,omitempty" jsonschema:"new reminder N minutes before start (0..527040); the event is also notified at the start moment"`
 	ClearRemind         bool    `json:"clear_remind,omitempty" jsonschema:"remove the reminder"`
 	Repeat              *string `json:"repeat,omitempty" jsonschema:"repeat rule: empty string disables, or daily, weekly, monthly, yearly"`
 }

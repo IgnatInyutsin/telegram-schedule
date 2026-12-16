@@ -286,6 +286,15 @@ func (b *Bot) handleMessage(ctx context.Context, msg *telegram.Message) error {
 	return b.handleText(ctx, chatID, text)
 }
 
+func isMainMenuInput(text string) bool {
+	switch text {
+	case btnToday, btnUpcoming, btnEvents, btnAllEvents, btnTodo, btnAdd,
+		"/add", "/today", "/upcoming", "/events", "/all_events", "/todo":
+		return true
+	}
+	return false
+}
+
 // handleText processes menu buttons and text input. Sections are filled in
 // by the menu/add-dialog implementation.
 func (b *Bot) handleText(ctx context.Context, chatID int64, text string) error {
@@ -296,6 +305,23 @@ func (b *Bot) handleText(ctx context.Context, chatID int64, text string) error {
 		b.clearTaskWizard(chatID)
 		b.clearReminderWizard(chatID)
 		return b.sendText(ctx, chatID, helpText, mainMenu())
+	}
+	// Menu navigation must always work even while a wizard is waiting for
+	// input. Cancel any active wizard (and remove its stale keyboard) and let
+	// the regular menu handler below open the requested screen.
+	if isMainMenuInput(text) {
+		if w := b.getWizard(chatID); w != nil {
+			b.clearWizard(chatID)
+			b.removeWizardInline(ctx, chatID, w.MessageID)
+		}
+		if w := b.getTaskWizard(chatID); w != nil {
+			b.clearTaskWizard(chatID)
+			b.removeWizardInline(ctx, chatID, w.MessageID)
+		}
+		if w := b.getReminderWizard(chatID); w != nil {
+			b.clearReminderWizard(chatID)
+			b.removeWizardInline(ctx, chatID, w.MessageID)
+		}
 	}
 	if b.hasWizard(chatID) {
 		if handled, err := b.handleWizardText(ctx, chatID, text); handled || err != nil {
@@ -426,6 +452,10 @@ func (b *Bot) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) er
 		if errors.Is(err, store.ErrNotFound) {
 			_ = removeKeyboard()
 			return answer("Задача не найдена")
+		}
+		if errors.Is(err, store.ErrInvalid) {
+			_ = removeKeyboard()
+			return answer("Задача отменена")
 		}
 		if err != nil {
 			return err

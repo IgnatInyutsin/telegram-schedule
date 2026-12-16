@@ -9,17 +9,25 @@ import (
 	"github.com/ignat/telegram-schedule/internal/store"
 )
 
-// Sender delivers a rendered reminder to the user.
+const (
+	metaCriticalDigestDate  = "critical_digest_date"
+	metaCriticalDigestRetry = "critical_digest_retry_at"
+	criticalDigestRetryWait = time.Minute
+)
+
+// Sender delivers rendered reminders and the critical tasks digest to the user.
 type Sender interface {
 	SendReminder(ctx context.Context, rem *store.Reminder, task *store.Task, event *store.Event) error
+	SendCriticalDigest(ctx context.Context, tasks []*store.Task) error
 }
 
 // Scheduler turns stored reminders into deliveries and materializes recurring events.
 type Scheduler struct {
-	store  *store.Store
-	sender Sender
-	now    func() time.Time
-	logger *slog.Logger
+	store         *store.Store
+	sender        Sender
+	now           func() time.Time
+	logger        *slog.Logger
+	digestMinutes int
 }
 
 func New(st *store.Store, sender Sender, now func() time.Time, logger *slog.Logger) *Scheduler {
@@ -29,7 +37,15 @@ func New(st *store.Store, sender Sender, now func() time.Time, logger *slog.Logg
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Scheduler{store: st, sender: sender, now: now, logger: logger}
+	return &Scheduler{store: st, sender: sender, now: now, logger: logger, digestMinutes: 21 * 60}
+}
+
+// SetCriticalDigestMinutes sets the local time of day (minutes since midnight)
+// when the daily critical tasks digest is sent.
+func (s *Scheduler) SetCriticalDigestMinutes(minutes int) {
+	if minutes >= 0 && minutes < 24*60 {
+		s.digestMinutes = minutes
+	}
 }
 
 // Tick performs one scheduler pass. Handled delivery failures are retried later
@@ -37,6 +53,15 @@ func New(st *store.Store, sender Sender, now func() time.Time, logger *slog.Logg
 func (s *Scheduler) Tick(ctx context.Context) error {
 	now := s.now().UTC().Truncate(time.Second)
 
+	if err := s.store.CancelOrphanReminders(); err != nil {
+		return err
+	}
+	if err := s.store.EnsureEventStartReminders(now); err != nil {
+		return err
+	}
+	if err := s.store.EnsureCriticalTaskReminders(now); err != nil {
+		return err
+	}
 	if _, err := s.store.GenerateNextOccurrences(now); err != nil {
 		return err
 	}
@@ -97,6 +122,64 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 		}
 		s.logger.Info("reminder sent", "reminder_id", rem.ID, "kind", rem.Kind)
 	}
+	if err := s.maybeSendCriticalDigest(ctx, now); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Scheduler) maybeSendCriticalDigest(ctx context.Context, now time.Time) error {
+	local := now.In(s.store.Location())
+	if local.Hour()*60+local.Minute() < s.digestMinutes {
+		return nil
+	}
+	day := local.Format("2006-01-02")
+	sentDay, err := s.store.GetMeta(metaCriticalDigestDate)
+	if err != nil {
+		return err
+	}
+	if sentDay == day {
+		return nil
+	}
+	retryRaw, err := s.store.GetMeta(metaCriticalDigestRetry)
+	if err != nil {
+		return err
+	}
+	if retryRaw != "" {
+		if retryAt, err := time.Parse(time.RFC3339, retryRaw); err == nil && now.Before(retryAt) {
+			return nil
+		}
+	}
+	all, err := s.store.ListTasks(store.TaskOpen)
+	if err != nil {
+		return err
+	}
+	critical := make([]*store.Task, 0)
+	for _, t := range all {
+		if t.Priority == 2 {
+			critical = append(critical, t)
+		}
+	}
+	if len(critical) == 0 {
+		if err := s.store.SetMeta(metaCriticalDigestDate, day); err != nil {
+			return err
+		}
+		_ = s.store.SetMeta(metaCriticalDigestRetry, "")
+		return nil
+	}
+	if err := s.sender.SendCriticalDigest(ctx, critical); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		s.logger.Error("send critical digest failed", "error", err)
+		_ = s.store.SetMeta(metaCriticalDigestRetry, now.Add(criticalDigestRetryWait).UTC().Format(time.RFC3339))
+		return nil
+	}
+	if err := s.store.SetMeta(metaCriticalDigestDate, day); err != nil {
+		return err
+	}
+	_ = s.store.SetMeta(metaCriticalDigestRetry, "")
+	s.logger.Info("critical digest sent", "tasks", len(critical))
 	return nil
 }
 

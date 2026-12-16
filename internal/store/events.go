@@ -143,9 +143,10 @@ func (s *Store) CreateEvent(in EventInput, now time.Time) (*Event, error) {
 		return nil, err
 	}
 	if in.RemindBeforeMinutes != nil {
-		fireAt := start.Add(-time.Duration(*in.RemindBeforeMinutes) * time.Minute)
-		if _, err := insertReminderTx(tx, title, fireAt, KindEvent, nil, &id, owner, ownerLabel, now); err != nil {
-			return nil, err
+		for _, fireAt := range eventReminderFires(start, in.RemindBeforeMinutes, now) {
+			if _, err := insertReminderTx(tx, title, fireAt, KindEvent, nil, &id, fireAt.Equal(start), false, owner, ownerLabel, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -172,12 +173,24 @@ func (s *Store) GetEvent(id int64) (*Event, error) {
 	return e, nil
 }
 
-func eventReminderFire(e *Event) *time.Time {
-	if e.RemindBeforeMinutes == nil {
+// eventReminderFires returns future reminder moments for an event. An event
+// with a configured reminder is notified both N minutes before start (when
+// N > 0) and at the start moment. Events without a reminder rule produce none.
+func eventReminderFires(start time.Time, remindBefore *int, now time.Time) []time.Time {
+	if remindBefore == nil {
 		return nil
 	}
-	f := e.StartAt.Add(-time.Duration(*e.RemindBeforeMinutes) * time.Minute)
-	return &f
+	out := make([]time.Time, 0, 2)
+	if *remindBefore > 0 {
+		advance := start.Add(-time.Duration(*remindBefore) * time.Minute)
+		if advance.After(now) {
+			out = append(out, advance)
+		}
+	}
+	if start.After(now) {
+		out = append(out, start)
+	}
+	return out
 }
 
 // UpdateEvent patches an event and reconciles its pending reminder.
@@ -257,6 +270,9 @@ func (s *Store) UpdateEvent(id int64, p EventPatch, now time.Time) (*Event, erro
 		e.Title, e.Notes, fmtTime(e.StartAt), fmtTimePtr(e.EndAt), boolInt(e.AllDay), nullIntPtr(e.RemindBeforeMinutes), e.Repeat, id); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(`UPDATE reminders SET text=? WHERE kind=? AND event_id=?`, e.Title, KindEvent, id); err != nil {
+		return nil, err
+	}
 	if timeChanged {
 		if err := s.syncEventReminderTx(tx, e, now); err != nil {
 			return nil, err
@@ -269,6 +285,13 @@ func (s *Store) UpdateEvent(id int64, p EventPatch, now time.Time) (*Event, erro
 }
 
 func (s *Store) syncEventReminderTx(tx dbtx, e *Event, now time.Time) error {
+	return reconcileEventRemindersTx(tx, e, now, 0)
+}
+
+// reconcileEventRemindersTx makes the pending event reminders match the
+// desired rule (advance + start). preserveID, when non-zero, is reused for the
+// first desired firing (used by UpdateReminder so an edited reminder keeps its ID).
+func reconcileEventRemindersTx(tx dbtx, e *Event, now time.Time, preserveID int64) error {
 	rows, err := tx.Query(`SELECT id FROM reminders WHERE kind = ? AND event_id = ? AND status = ? ORDER BY id`, KindEvent, e.ID, ReminderPending)
 	if err != nil {
 		return err
@@ -287,32 +310,43 @@ func (s *Store) syncEventReminderTx(tx dbtx, e *Event, now time.Time) error {
 		return err
 	}
 	rows.Close()
-
-	desired := eventReminderFire(e)
-	if desired == nil {
+	if preserveID > 0 {
+		filtered := []int64{preserveID}
 		for _, id := range ids {
-			if _, err := tx.Exec(`UPDATE reminders SET status = ?, next_attempt_at = NULL WHERE id = ?`, ReminderCancelled, id); err != nil {
-				return err
+			if id != preserveID {
+				filtered = append(filtered, id)
 			}
 		}
-		return nil
+		ids = filtered
 	}
-	if len(ids) > 0 {
-		if _, err := tx.Exec(`UPDATE reminders SET fire_at = ?, next_attempt_at = NULL WHERE id = ?`, fmtTime(*desired), ids[0]); err != nil {
+
+	desired := eventReminderFires(e.StartAt, e.RemindBeforeMinutes, now)
+	for i, fire := range desired {
+		if i < len(ids) {
+			id := ids[i]
+			if _, err := tx.Exec(`UPDATE reminders SET text = ?, fire_at = ?, status = ?, next_attempt_at = NULL, sent_at = NULL, attempts = 0, event_start = ? WHERE id = ?`,
+				e.Title, fmtTime(fire), ReminderPending, boolInt(fire.Equal(e.StartAt)), id); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := insertReminderTx(tx, e.Title, fire, KindEvent, nil, &e.ID, fire.Equal(e.StartAt), false, e.Owner, e.OwnerLabel, now); err != nil {
 			return err
 		}
-		for _, id := range ids[1:] {
-			if _, err := tx.Exec(`UPDATE reminders SET status = ?, next_attempt_at = NULL WHERE id = ?`, ReminderCancelled, id); err != nil {
-				return err
-			}
+	}
+	for _, id := range ids[minInt(len(desired), len(ids)):] {
+		if _, err := tx.Exec(`UPDATE reminders SET status = ?, next_attempt_at = NULL WHERE id = ?`, ReminderCancelled, id); err != nil {
+			return err
 		}
-		return nil
 	}
-	if !desired.After(now) {
-		return nil
+	return nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
 	}
-	_, err = insertReminderTx(tx, e.Title, *desired, KindEvent, nil, &e.ID, e.Owner, e.OwnerLabel, now)
-	return err
+	return b
 }
 
 // CancelEvent cancels an event and its pending reminder.
@@ -335,11 +369,37 @@ func (s *Store) CancelEvent(id int64, now time.Time) (*Event, error) {
 		}
 		return e, nil
 	}
-	if _, err := tx.Exec(`UPDATE events SET status = ? WHERE id = ?`, EventCancelled, id); err != nil {
-		return nil, err
+	// Cancelling a repeating event cancels this occurrence and all later ones
+	// in the series, so the result does not depend on whether the next
+	// occurrence has already been materialized by the scheduler.
+	ids := []int64{id}
+	if e.Repeat != "" {
+		rows, err := tx.Query(`SELECT id FROM events WHERE series_id = ? AND status = ? AND start_at >= ? AND id != ?`,
+			e.SeriesID, EventScheduled, fmtTime(e.StartAt), id)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var other int64
+			if err := rows.Scan(&other); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ids = append(ids, other)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	if err := cancelPendingEventRemindersTx(tx, id); err != nil {
-		return nil, err
+	for _, evID := range ids {
+		if _, err := tx.Exec(`UPDATE events SET status = ? WHERE id = ?`, EventCancelled, evID); err != nil {
+			return nil, err
+		}
+		if err := cancelPendingEventRemindersTx(tx, evID); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -348,11 +408,13 @@ func (s *Store) CancelEvent(id int64, now time.Time) (*Event, error) {
 	return e, nil
 }
 
-// ListEvents returns scheduled events whose start is in [from, to).
+// ListEvents returns scheduled events overlapping [from, to). Multi-day events
+// whose start is before from but whose end is after from are included.
 func (s *Store) ListEvents(from, to time.Time) ([]*Event, error) {
 	rows, err := s.db.Query(`SELECT `+eventColumns+` FROM events
-		WHERE status = ? AND start_at >= ? AND start_at < ?
-		ORDER BY start_at ASC, id ASC`, EventScheduled, fmtTime(from), fmtTime(to))
+		WHERE status = ? AND start_at < ?
+		  AND ((end_at IS NOT NULL AND end_at > ?) OR (end_at IS NULL AND start_at >= ?))
+		ORDER BY start_at ASC, id ASC`, EventScheduled, fmtTime(to), fmtTime(from), fmtTime(from))
 	if err != nil {
 		return nil, err
 	}
@@ -443,29 +505,41 @@ func (s *Store) generateNextForSeries(seriesID int64, now time.Time) (*Event, er
 	}
 	defer tx.Rollback()
 
-	// Use the latest occurrence of the series as the template, so edits made to
-	// the current occurrence (duration, title, notes, reminder, repeat, etc.)
-	// carry over to the next one.
-	latest, err := scanEvent(tx.QueryRow(`SELECT `+eventColumns+` FROM events WHERE series_id = ? AND repeat != '' ORDER BY start_at DESC LIMIT 1`, seriesID))
+	// Use the latest occurrence of the entire series as the template, so edits
+	// made to the current occurrence (duration, title, notes, reminder, repeat,
+	// etc.) carry over to the next one. If repeat was cleared on the latest
+	// occurrence or it was cancelled, the series is stopped.
+	latest, err := scanEvent(tx.QueryRow(`SELECT `+eventColumns+` FROM events WHERE series_id = ? ORDER BY start_at DESC LIMIT 1`, seriesID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if latest.Status != EventScheduled {
+	if latest.Repeat == "" || latest.Status != EventScheduled {
 		return nil, nil
 	}
 	// The next occurrence is already scheduled.
 	if latest.StartAt.After(now) {
 		return nil, nil
 	}
-	next, err := AddPeriod(latest.StartAt, latest.Repeat, s.loc)
+	// Remember the original anchor date so month-end repeats (Jan 31, Feb 29)
+	// do not drift to the 28th.
+	var anchorStr string
+	err = tx.QueryRow(`SELECT start_at FROM events WHERE series_id = ? ORDER BY start_at ASC LIMIT 1`, seriesID).Scan(&anchorStr)
+	if err != nil {
+		return nil, err
+	}
+	anchor, err := parseTime(anchorStr)
+	if err != nil {
+		return nil, err
+	}
+	next, err := AddPeriodAnchored(latest.StartAt, anchor, latest.Repeat, s.loc)
 	if err != nil {
 		return nil, err
 	}
 	for !next.After(now) {
-		next, err = AddPeriod(next, latest.Repeat, s.loc)
+		next, err = AddPeriodAnchored(next, anchor, latest.Repeat, s.loc)
 		if err != nil {
 			return nil, err
 		}
@@ -496,9 +570,10 @@ func (s *Store) generateNextForSeries(seriesID int64, now time.Time) (*Event, er
 		return nil, err
 	}
 	if latest.RemindBeforeMinutes != nil {
-		fireAt := next.Add(-time.Duration(*latest.RemindBeforeMinutes) * time.Minute)
-		if _, err := insertReminderTx(tx, latest.Title, fireAt, KindEvent, nil, &newID, latest.Owner, latest.OwnerLabel, now); err != nil {
-			return nil, err
+		for _, fireAt := range eventReminderFires(next, latest.RemindBeforeMinutes, now) {
+			if _, err := insertReminderTx(tx, latest.Title, fireAt, KindEvent, nil, &newID, fireAt.Equal(next), false, latest.Owner, latest.OwnerLabel, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

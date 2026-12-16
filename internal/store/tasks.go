@@ -44,6 +44,12 @@ type Task struct {
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 	Owner       string     `json:"owner,omitempty"`
 	OwnerLabel  string     `json:"owner_label,omitempty"`
+
+	// Internal recurrence state: the anchor date defines the original day of
+	// month for monthly/yearly repeats; the offset preserves the reminder's
+	// position relative to the deadline even after snoozing a single firing.
+	repeatAnchor          *time.Time
+	repeatRemindOffsetSec *int
 }
 
 type TaskInput struct {
@@ -69,16 +75,18 @@ type TaskPatch struct {
 	Status      *string
 }
 
-const taskColumns = `id, title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, completed_at, owner, owner_label`
+const taskColumns = `id, title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, completed_at, owner, owner_label, repeat_anchor_at, repeat_remind_offset_seconds`
 
 func scanTask(sc scanner) (*Task, error) {
 	var (
 		t                       Task
 		dueAt, remindAt, compAt sql.NullString
+		anchorAt                sql.NullString
+		remindOffset            sql.NullInt64
 		createdAt               string
 		dueDateOnly             int
 	)
-	if err := sc.Scan(&t.ID, &t.Title, &t.Notes, &dueAt, &dueDateOnly, &remindAt, &t.Priority, &t.Status, &t.Repeat, &createdAt, &compAt, &t.Owner, &t.OwnerLabel); err != nil {
+	if err := sc.Scan(&t.ID, &t.Title, &t.Notes, &dueAt, &dueDateOnly, &remindAt, &t.Priority, &t.Status, &t.Repeat, &createdAt, &compAt, &t.Owner, &t.OwnerLabel, &anchorAt, &remindOffset); err != nil {
 		return nil, err
 	}
 	var err error
@@ -91,11 +99,32 @@ func scanTask(sc scanner) (*Task, error) {
 	if t.CompletedAt, err = parseNullTime(compAt); err != nil {
 		return nil, err
 	}
+	if t.repeatAnchor, err = parseNullTime(anchorAt); err != nil {
+		return nil, err
+	}
+	if remindOffset.Valid {
+		v := int(remindOffset.Int64)
+		t.repeatRemindOffsetSec = &v
+	}
 	t.DueDateOnly = dueDateOnly != 0
 	if t.CreatedAt, err = parseTime(createdAt); err != nil {
 		return nil, err
 	}
 	return &t, nil
+}
+
+func repeatAnchorValue(repeat string, due *time.Time) any {
+	if repeat == "" || due == nil {
+		return nil
+	}
+	return fmtTime(*due)
+}
+
+func repeatRemindOffsetValue(repeat string, due, remind *time.Time) any {
+	if repeat == "" || due == nil || remind == nil {
+		return nil
+	}
+	return int(due.Sub(*remind) / time.Second)
 }
 
 func normalizeDue(due *time.Time, dateOnly bool, loc *time.Location) *time.Time {
@@ -141,9 +170,10 @@ func (s *Store) CreateTask(in TaskInput, now time.Time) (*Task, error) {
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(`INSERT INTO tasks(title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, owner, owner_label)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		title, strings.TrimSpace(in.Notes), fmtTimePtr(due), boolInt(in.DueDateOnly), fmtTimePtr(remind), in.Priority, TaskOpen, in.Repeat, fmtTime(now), owner, ownerLabel)
+	res, err := tx.Exec(`INSERT INTO tasks(title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, owner, owner_label, repeat_anchor_at, repeat_remind_offset_seconds)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		title, strings.TrimSpace(in.Notes), fmtTimePtr(due), boolInt(in.DueDateOnly), fmtTimePtr(remind), in.Priority, TaskOpen, in.Repeat, fmtTime(now), owner, ownerLabel,
+		repeatAnchorValue(in.Repeat, due), repeatRemindOffsetValue(in.Repeat, due, remind))
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +182,15 @@ func (s *Store) CreateTask(in TaskInput, now time.Time) (*Task, error) {
 		return nil, err
 	}
 	if remind != nil {
-		if _, err := insertReminderTx(tx, title, *remind, KindTask, &id, nil, owner, ownerLabel, now); err != nil {
+		if _, err := insertReminderTx(tx, title, *remind, KindTask, &id, nil, false, false, owner, ownerLabel, now); err != nil {
 			return nil, err
 		}
+	}
+	if err := syncTaskAutoDueReminderTx(tx, &Task{
+		ID: id, Title: title, DueAt: due, DueDateOnly: in.DueDateOnly, Priority: in.Priority,
+		Status: TaskOpen, Owner: owner, OwnerLabel: ownerLabel,
+	}, now); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -245,6 +281,30 @@ func (s *Store) UpdateTask(id int64, p TaskPatch, now time.Time) (*Task, error) 
 	if t.Repeat != "" && t.DueAt == nil {
 		return nil, fmt.Errorf("%w: repeating task requires due time (срок)", ErrInvalid)
 	}
+	if t.Status != TaskOpen && p.RemindAt.Set && p.RemindAt.Value != nil {
+		return nil, fmt.Errorf("%w: cannot schedule a reminder for a closed task", ErrInvalid)
+	}
+	if t.Status != TaskOpen {
+		t.RemindAt = nil
+		t.repeatAnchor = nil
+		t.repeatRemindOffsetSec = nil
+	} else if t.Repeat == "" {
+		t.repeatAnchor = nil
+		t.repeatRemindOffsetSec = nil
+	} else {
+		if (p.DueAt.Set || p.Repeat != nil || t.repeatAnchor == nil) && t.DueAt != nil {
+			v := *t.DueAt
+			t.repeatAnchor = &v
+		}
+		if p.DueAt.Set || p.RemindAt.Set || p.Repeat != nil || t.repeatRemindOffsetSec == nil {
+			if t.DueAt != nil && t.RemindAt != nil {
+				v := int(t.DueAt.Sub(*t.RemindAt) / time.Second)
+				t.repeatRemindOffsetSec = &v
+			} else {
+				t.repeatRemindOffsetSec = nil
+			}
+		}
+	}
 
 	var completedAt *time.Time
 	if t.Status == TaskOpen {
@@ -254,18 +314,28 @@ func (s *Store) UpdateTask(id int64, p TaskPatch, now time.Time) (*Task, error) 
 	}
 	completedAt = t.CompletedAt
 
-	if _, err := tx.Exec(`UPDATE tasks SET title=?, notes=?, due_at=?, due_date_only=?, remind_at=?, priority=?, status=?, repeat=?, completed_at=? WHERE id=?`,
-		t.Title, t.Notes, fmtTimePtr(t.DueAt), boolInt(t.DueDateOnly), fmtTimePtr(t.RemindAt), t.Priority, t.Status, t.Repeat, fmtTimePtr(completedAt), id); err != nil {
+	if _, err := tx.Exec(`UPDATE tasks SET title=?, notes=?, due_at=?, due_date_only=?, remind_at=?, priority=?, status=?, repeat=?, completed_at=?, repeat_anchor_at=?, repeat_remind_offset_seconds=? WHERE id=?`,
+		t.Title, t.Notes, fmtTimePtr(t.DueAt), boolInt(t.DueDateOnly), fmtTimePtr(t.RemindAt), t.Priority, t.Status, t.Repeat, fmtTimePtr(completedAt),
+		fmtTimePtr(t.repeatAnchor), nullIntPtr(t.repeatRemindOffsetSec), id); err != nil {
 		return nil, err
 	}
-	if p.RemindAt.Set {
-		if err := syncTaskReminderTx(tx, id, t.Title, t.Owner, t.OwnerLabel, t.RemindAt, norm(now)); err != nil {
-			return nil, err
-		}
+	if _, err := tx.Exec(`UPDATE reminders SET text=? WHERE kind=? AND task_id=?`, t.Title, KindTask, id); err != nil {
+		return nil, err
 	}
-	if p.Status != nil && t.Status == TaskCancelled {
+	if t.Status != TaskOpen {
 		if err := cancelPendingTaskRemindersTx(tx, id); err != nil {
 			return nil, err
+		}
+	} else {
+		if p.RemindAt.Set {
+			if err := syncTaskReminderTx(tx, id, t.Title, t.Owner, t.OwnerLabel, t.RemindAt, norm(now)); err != nil {
+				return nil, err
+			}
+		}
+		if p.DueAt.Set || p.DueDateOnly != nil || p.Priority != nil || p.Status != nil {
+			if err := syncTaskAutoDueReminderTx(tx, t, norm(now)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -297,7 +367,10 @@ func (s *Store) CompleteTask(id int64, now time.Time) (*Task, error) {
 		}
 		return t, nil
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET status=?, completed_at=? WHERE id=?`, TaskDone, fmtTime(now), id); err != nil {
+	if t.Status == TaskCancelled {
+		return nil, fmt.Errorf("%w: task %d is cancelled", ErrInvalid, id)
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, completed_at=?, remind_at=NULL WHERE id=?`, TaskDone, fmtTime(now), id); err != nil {
 		return nil, err
 	}
 	if err := cancelPendingTaskRemindersTx(tx, id); err != nil {
@@ -305,22 +378,49 @@ func (s *Store) CompleteTask(id int64, now time.Time) (*Task, error) {
 	}
 
 	if t.Repeat != "" && t.DueAt != nil {
-		nextDue, err := AddPeriod(*t.DueAt, t.Repeat, s.loc)
-		if err != nil {
-			return nil, err
+		anchor := *t.DueAt
+		if t.repeatAnchor != nil {
+			anchor = *t.repeatAnchor
 		}
-		nextDuePtr := normalizeDue(&nextDue, t.DueDateOnly, s.loc)
-		var nextRemind *time.Time
+		var offset *time.Duration
+		var offsetSec *int
 		if t.RemindAt != nil {
-			nr, err := AddPeriod(*t.RemindAt, t.Repeat, s.loc)
+			sec := int(t.DueAt.Sub(*t.RemindAt) / time.Second)
+			if t.repeatRemindOffsetSec != nil {
+				sec = *t.repeatRemindOffsetSec
+			}
+			offsetSec = &sec
+			d := time.Duration(sec) * time.Second
+			offset = &d
+		}
+
+		base := *t.DueAt
+		var nextDue time.Time
+		var nextRemind *time.Time
+		for {
+			var err error
+			nextDue, err = AddPeriodAnchored(base, anchor, t.Repeat, s.loc)
 			if err != nil {
 				return nil, err
 			}
-			nextRemind = &nr
+			base = nextDue
+			nextDuePtr := normalizeDue(&nextDue, t.DueDateOnly, s.loc)
+			nextDue = *nextDuePtr
+			nextRemind = nil
+			if offset != nil {
+				nr := nextDue.Add(-*offset)
+				nextRemind = &nr
+			}
+			if nextDue.After(now) && (nextRemind == nil || nextRemind.After(now)) {
+				break
+			}
 		}
-		res, err := tx.Exec(`INSERT INTO tasks(title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, owner, owner_label)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			t.Title, t.Notes, fmtTimePtr(nextDuePtr), boolInt(t.DueDateOnly), fmtTimePtr(nextRemind), t.Priority, TaskOpen, t.Repeat, fmtTime(now), t.Owner, t.OwnerLabel)
+		nextDuePtr := nextDue
+		nextAnchor := anchor
+		res, err := tx.Exec(`INSERT INTO tasks(title, notes, due_at, due_date_only, remind_at, priority, status, repeat, created_at, owner, owner_label, repeat_anchor_at, repeat_remind_offset_seconds)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			t.Title, t.Notes, fmtTimePtr(&nextDuePtr), boolInt(t.DueDateOnly), fmtTimePtr(nextRemind), t.Priority, TaskOpen, t.Repeat, fmtTime(now), t.Owner, t.OwnerLabel,
+			fmtTimePtr(&nextAnchor), nullIntPtr(offsetSec))
 		if err != nil {
 			return nil, err
 		}
@@ -329,9 +429,16 @@ func (s *Store) CompleteTask(id int64, now time.Time) (*Task, error) {
 			return nil, err
 		}
 		if nextRemind != nil {
-			if _, err := insertReminderTx(tx, t.Title, *nextRemind, KindTask, &newID, nil, t.Owner, t.OwnerLabel, now); err != nil {
+			if _, err := insertReminderTx(tx, t.Title, *nextRemind, KindTask, &newID, nil, false, false, t.Owner, t.OwnerLabel, now); err != nil {
 				return nil, err
 			}
+		}
+		nextTask := &Task{
+			ID: newID, Title: t.Title, DueAt: &nextDuePtr, DueDateOnly: t.DueDateOnly,
+			Priority: t.Priority, Status: TaskOpen, Owner: t.Owner, OwnerLabel: t.OwnerLabel,
+		}
+		if err := syncTaskAutoDueReminderTx(tx, nextTask, now); err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -339,6 +446,7 @@ func (s *Store) CompleteTask(id int64, now time.Time) (*Task, error) {
 	}
 	t.Status = TaskDone
 	t.CompletedAt = &now
+	t.RemindAt = nil
 	return t, nil
 }
 

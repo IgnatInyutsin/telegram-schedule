@@ -16,8 +16,8 @@ type answerFunc func(string) error
 type editTextFunc func(text string, markup any, parseMode string) error
 
 func safeOrigin(origin string) string {
-	if origin == "today" {
-		return origin
+	if page, ok := todayPageFromOrigin(origin); ok {
+		return originForTodayPage(page)
 	}
 	if page, ok := todoPageFromOrigin(origin); ok {
 		return originForTodoPage(page)
@@ -99,8 +99,15 @@ func (b *Bot) taskCard(ctx context.Context, t *store.Task, origin string, now ti
 	} else {
 		sb.WriteString("Срок: не задан\n")
 	}
+	autoDue := t.Status == store.TaskOpen && t.Priority == 2 && t.DueAt != nil && !t.DueDateOnly && t.DueAt.After(now)
 	if t.RemindAt != nil {
-		fmt.Fprintf(&sb, "Напоминание: %s\n", formatDateTime(*t.RemindAt, b.loc))
+		line := "Напоминание: " + formatDateTime(*t.RemindAt, b.loc)
+		if autoDue {
+			line += " + в срок " + formatDateTime(*t.DueAt, b.loc)
+		}
+		sb.WriteString(line + "\n")
+	} else if autoDue {
+		fmt.Fprintf(&sb, "Напоминание: в срок %s\n", formatDateTime(*t.DueAt, b.loc))
 	} else {
 		sb.WriteString("Напоминание: нет\n")
 	}
@@ -121,28 +128,34 @@ func (b *Bot) taskCard(ctx context.Context, t *store.Task, origin string, now ti
 
 	rows := [][]telegram.InlineKeyboardButton{}
 	if t.Status == store.TaskOpen {
-		rows = append(rows, []telegram.InlineKeyboardButton{btn("✅ Готово", fmt.Sprintf("a:tdone:%d:%s", t.ID, origin))})
+		rows = append(rows,
+			[]telegram.InlineKeyboardButton{btn("✅ Готово", fmt.Sprintf("a:tdone:%d:%s", t.ID, origin))},
+			[]telegram.InlineKeyboardButton{
+				btn("✏️ Название", fmt.Sprintf("ed:t:%d:title:%s", t.ID, origin)),
+				btn("📝 Заметка", fmt.Sprintf("ed:t:%d:notes:%s", t.ID, origin)),
+			},
+			[]telegram.InlineKeyboardButton{
+				btn("📅 Срок", fmt.Sprintf("ed:t:%d:due:%s", t.ID, origin)),
+				btn("⏰ Напоминание", fmt.Sprintf("ed:t:%d:remind:%s", t.ID, origin)),
+			},
+			[]telegram.InlineKeyboardButton{
+				btn("🔁 Повтор", fmt.Sprintf("ed:t:%d:repeat:%s", t.ID, origin)),
+				btn("🏷 Приоритет: "+priorityLabel(t.Priority), fmt.Sprintf("a:tprio:%d:%s", t.ID, origin)),
+			},
+			[]telegram.InlineKeyboardButton{
+				btn("🗑 Удалить", fmt.Sprintf("del:t:%d:%s", t.ID, origin)),
+				btn("◀️ Назад", "nav:"+origin),
+			},
+		)
 	} else {
-		rows = append(rows, []telegram.InlineKeyboardButton{btn("↩️ Вернуть", fmt.Sprintf("a:treopen:%d:%s", t.ID, origin))})
+		rows = append(rows,
+			[]telegram.InlineKeyboardButton{btn("↩️ Вернуть", fmt.Sprintf("a:treopen:%d:%s", t.ID, origin))},
+			[]telegram.InlineKeyboardButton{
+				btn("🗑 Удалить", fmt.Sprintf("del:t:%d:%s", t.ID, origin)),
+				btn("◀️ Назад", "nav:"+origin),
+			},
+		)
 	}
-	rows = append(rows,
-		[]telegram.InlineKeyboardButton{
-			btn("✏️ Название", fmt.Sprintf("ed:t:%d:title:%s", t.ID, origin)),
-			btn("📝 Заметка", fmt.Sprintf("ed:t:%d:notes:%s", t.ID, origin)),
-		},
-		[]telegram.InlineKeyboardButton{
-			btn("📅 Срок", fmt.Sprintf("ed:t:%d:due:%s", t.ID, origin)),
-			btn("⏰ Напоминание", fmt.Sprintf("ed:t:%d:remind:%s", t.ID, origin)),
-		},
-		[]telegram.InlineKeyboardButton{
-			btn("🔁 Повтор", fmt.Sprintf("ed:t:%d:repeat:%s", t.ID, origin)),
-			btn("🏷 Приоритет: "+priorityLabel(t.Priority), fmt.Sprintf("a:tprio:%d:%s", t.ID, origin)),
-		},
-		[]telegram.InlineKeyboardButton{
-			btn("🗑 Удалить", fmt.Sprintf("del:t:%d:%s", t.ID, origin)),
-			btn("◀️ Назад", "nav:"+origin),
-		},
-	)
 	return sb.String(), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
@@ -352,6 +365,8 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 		if _, err := b.st.CompleteTask(id, b.now()); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				answer("Задача не найдена")
+			} else if errors.Is(err, store.ErrInvalid) {
+				answer("Задача отменена")
 			} else {
 				return true, err
 			}
@@ -376,6 +391,9 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 			if _, err := b.st.CompleteTask(id, b.now()); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					answer("Задача не найдена")
+					success = false
+				} else if errors.Is(err, store.ErrInvalid) {
+					answer("Задача отменена")
 					success = false
 				} else {
 					return true, err
@@ -621,8 +639,12 @@ func (b *Bot) handleCardCallback(ctx context.Context, chatID, messageID int64, c
 func (b *Bot) verifyEntityForEdit(kind string, id int64, field string) error {
 	switch kind {
 	case "t":
-		if _, err := b.st.GetTask(id); err != nil {
+		t, err := b.st.GetTask(id)
+		if err != nil {
 			return err
+		}
+		if t.Status != store.TaskOpen {
+			return fmt.Errorf("задача закрыта")
 		}
 		switch field {
 		case "title", "notes", "due", "remind", "repeat":

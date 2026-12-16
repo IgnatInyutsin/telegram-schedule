@@ -107,7 +107,9 @@ func (s *Store) migrate() error {
 			created_at TEXT NOT NULL,
 			completed_at TEXT,
 			owner TEXT NOT NULL DEFAULT 'user',
-			owner_label TEXT NOT NULL DEFAULT ''
+			owner_label TEXT NOT NULL DEFAULT '',
+			repeat_anchor_at TEXT,
+			repeat_remind_offset_seconds INTEGER
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_status_due ON tasks(status, due_at)`,
 		`CREATE TABLE IF NOT EXISTS events (
@@ -140,7 +142,9 @@ func (s *Store) migrate() error {
 			sent_at TEXT,
 			created_at TEXT NOT NULL,
 			owner TEXT NOT NULL DEFAULT 'user',
-			owner_label TEXT NOT NULL DEFAULT ''
+			owner_label TEXT NOT NULL DEFAULT '',
+			event_start INTEGER NOT NULL DEFAULT 0,
+			task_due INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, fire_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_reminders_task ON reminders(kind, task_id, status)`,
@@ -159,6 +163,18 @@ func (s *Store) migrate() error {
 		if err := s.ensureColumn(tbl, "owner_label", "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
 		}
+	}
+	if err := s.ensureColumn("tasks", "repeat_anchor_at", "TEXT"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("tasks", "repeat_remind_offset_seconds", "INTEGER"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("reminders", "event_start", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("reminders", "task_due", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -264,36 +280,47 @@ func validRepeat(r string) bool {
 
 // AddPeriod shifts t by one period of a repeat rule, preserving local wall-clock time.
 func AddPeriod(t time.Time, repeat string, loc *time.Location) (time.Time, error) {
+	return AddPeriodAnchored(t, t, repeat, loc)
+}
+
+// AddPeriodAnchored shifts t by one period of a repeat rule. For monthly and
+// yearly rules the day/month comes from anchor (clamped to the end of the
+// target month), so a series starting on Jan 31 does not drift to the 28th.
+func AddPeriodAnchored(t, anchor time.Time, repeat string, loc *time.Location) (time.Time, error) {
 	if loc == nil {
 		loc = time.UTC
 	}
 	switch repeat {
 	case "daily":
-		return t.AddDate(0, 0, 1), nil
+		// Convert to local time first so DST transitions preserve wall-clock time.
+		return t.In(loc).AddDate(0, 0, 1).UTC(), nil
 	case "weekly":
-		return t.AddDate(0, 0, 7), nil
+		return t.In(loc).AddDate(0, 0, 7).UTC(), nil
 	case "monthly":
 		lt := t.In(loc)
-		y, m, d := lt.Date()
+		al := anchor.In(loc)
+		y, m, _ := lt.Date()
 		ny, nm := y, m+1
 		if nm > time.December {
 			nm = time.January
 			ny++
 		}
 		last := time.Date(ny, nm+1, 0, 0, 0, 0, 0, loc).Day()
+		d := al.Day()
 		if d > last {
 			d = last
 		}
 		return time.Date(ny, nm, d, lt.Hour(), lt.Minute(), lt.Second(), 0, loc).UTC(), nil
 	case "yearly":
 		lt := t.In(loc)
-		y, m, d := lt.Date()
-		ny := y + 1
-		last := time.Date(ny, m+1, 0, 0, 0, 0, 0, loc).Day()
-		if d > last {
-			d = last
+		al := anchor.In(loc)
+		ny := lt.Year() + 1
+		am, ad := al.Month(), al.Day()
+		last := time.Date(ny, am+1, 0, 0, 0, 0, 0, loc).Day()
+		if ad > last {
+			ad = last
 		}
-		return time.Date(ny, m, d, lt.Hour(), lt.Minute(), lt.Second(), 0, loc).UTC(), nil
+		return time.Date(ny, am, ad, lt.Hour(), lt.Minute(), lt.Second(), 0, loc).UTC(), nil
 	}
 	return time.Time{}, fmt.Errorf("%w: unknown repeat %q", ErrInvalid, repeat)
 }
